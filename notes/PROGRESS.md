@@ -37,7 +37,7 @@ rel-f1 + rel-trial pilot passes E.
 | Branch pushed (origin at b81481c); RCI clone reset to it, `setup_env.sh` | DONE 2026-10-21 |
 | Notebook 03a full on RCI: 6 shards (driver-position, driver-dnf × scratch_all, cumulative, incremental; seeds 0-1; plateau-LR arm on cumulative) | DONE 2026-10-21, every gate passed (A100, 48-92 min per job). Outputs exist only on RCI: `notebooks/methodology/executed/*a100*`, `out/03_probe/` |
 | Notebook 00 on an A100 | DONE 2026-10-21, gate passed |
-| **BLOCKED: per-dataset A100 benchmarks (`run_benchmark.sh`) -> inputs of 08** | Jobs 11838343-50 can never start: they wait `afterok` on `cl2-fetch-event` (11838335), an ad-hoc `sbatch --wrap` that failed at once because its quotes reached Python as `\x27`. Fix: resubmit the rel-event fetch, re-point or drop the dependency |
+| Per-dataset A100 benchmarks (`run_benchmark.sh`, 1 GPU each) -> inputs of 08 | QUEUED 2026-10-26: jobs 11838343-50 were stuck behind a failed ad-hoc rel-event fetch (quotes reached Python as `\x27`); the fetch was resubmitted as 11900465, rel-event's benchmark now waits on it, the other 7 were released. Slurm's QOS caps us at 6 GPUs |
 | Notebook 03b -> checkpoint B | TODO, needs only the 03a outputs on RCI |
 | Notebooks 05-07 full on RCI -> checkpoint C | TODO |
 | Notebook 08 budget -> checkpoint D | drafted, needs 03 + benchmarks |
