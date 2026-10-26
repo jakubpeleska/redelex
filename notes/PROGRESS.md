@@ -2,8 +2,8 @@
 
 **Entry point for any new session.** Read this, then `notes/DECISIONS.md`.
 
-- Plan: `~/.claude/plans/home-pelesjak-claude-uploads-1ef0c075-1-idempotent-beaver.md`
-  (shared copy: Claude Doc "Incremental RDL Rerun Plan", https://claude.ai/artifact/5QMxFGYwT13mm9cHfPgxzT).
+- Plan: `notes/rerun-plan.md`, a snapshot of the Claude Doc "Incremental RDL Rerun Plan"
+  (https://claude.ai/artifact/5QMxFGYwT13mm9cHfPgxzT, the living copy).
 - Jakub's draft revision plan: `notes/revision-plan-2026-10-14.md`.
 - Paper status: **rejected** at NeurIPS 2026 E&D (2026-09-25; NHfu 4, CMu9 3, d22i 3, JDci 2).
   Revision venue **undecided**, so work stays anytime-shaped.
@@ -34,9 +34,11 @@ rel-f1 + rel-trial pilot passes E.
 | Notebooks 03a/03b, 04-07 smoke on CPU | PASS 2026-10-15 (machinery only; 03b's choice is meaningless at smoke scale) |
 | RQ4 driver support (init_model, first_update, delta_i_days=0, stop_rule=budget) | DONE 2026-10-15 |
 | Launch tooling: run_chain2.sh, submit_chains.py, benchmarks, setup_env, notebook jobs | DONE 2026-10-15 |
-| **BLOCKED: Jakub pushes the branch** | then: reset RCI clone, `sbatch slurm/rci/setup_env.sh` |
-| Notebook 03a full on RCI (6 shards) + 03b -> checkpoint B | TODO, after push |
-| Notebook 00 on an A100 + `submit_benchmarks.sh` -> inputs of 08 | TODO, after push |
+| Branch pushed (origin at b81481c); RCI clone reset to it, `setup_env.sh` | DONE 2026-10-21 |
+| Notebook 03a full on RCI: 6 shards (driver-position, driver-dnf × scratch_all, cumulative, incremental; seeds 0-1; plateau-LR arm on cumulative) | DONE 2026-10-21, every gate passed (A100, 48-92 min per job). Outputs exist only on RCI: `notebooks/methodology/executed/*a100*`, `out/03_probe/` |
+| Notebook 00 on an A100 | DONE 2026-10-21, gate passed |
+| **BLOCKED: per-dataset A100 benchmarks (`run_benchmark.sh`) -> inputs of 08** | Jobs 11838343-50 can never start: they wait `afterok` on `cl2-fetch-event` (11838335), an ad-hoc `sbatch --wrap` that failed at once because its quotes reached Python as `\x27`. Fix: resubmit the rel-event fetch, re-point or drop the dependency |
+| Notebook 03b -> checkpoint B | TODO, needs only the 03a outputs on RCI |
 | Notebooks 05-07 full on RCI -> checkpoint C | TODO |
 | Notebook 08 budget -> checkpoint D | drafted, needs 03 + benchmarks |
 | Pilot rel-f1 + rel-trial main grid -> checkpoint E | TODO |
