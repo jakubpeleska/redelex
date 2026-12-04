@@ -41,7 +41,8 @@ class AnytimeEvalCallback(L.Callback):
 
     Records ``{"step": s, **metrics}`` in :attr:`records` and logs each value as
     ``anytime_<name>`` at step ``s``. The final step of the fit is always
-    recorded, flagged ``final``.
+    recorded, flagged ``final``. It is taken in ``on_train_end``: by
+    ``on_fit_end`` Lightning has already moved the model back to the CPU.
     """
 
     def __init__(
@@ -106,7 +107,7 @@ class AnytimeEvalCallback(L.Callback):
         if anytime_schedule(step, self.base_schedule):
             self._run(trainer, pl_module, step)
 
-    def on_fit_end(self, trainer, pl_module):
+    def on_train_end(self, trainer, pl_module):
         self._run(trainer, pl_module, int(trainer.global_step), final=True)
 
 

@@ -97,6 +97,36 @@ def test_convergence_tracks_every_patience_in_one_run(tmp_path):
     assert all(torch.equal(primary[k], p2[k]) for k in p2)
 
 
+def test_convergence_waits_for_the_step_minimum(tmp_path):
+    #          check: 1    2    3    4    5    6    7    8
+    losses = [5.0, 4.0, 3.0, 3.5, 3.6, 2.5, 3.0, 3.1, 9, 9, 9]
+    cb = ConvergenceCallback(str(tmp_path / "a"), patiences=(2,), min_steps=65)
+    trainer = _fit(Toy(losses), [cb], max_steps=500)
+    # P=2 is reached at step 50, before the minimum; check 6 then improves, so it fires at check 8.
+    assert cb.summary()["patience"]["2"] == {"stop_step": 80, "best_step": 60, "best_value": 2.5, "checks": 8,
+                                             "hit_cap": False}
+    assert trainer.global_step == 80 and cb.summary()["min_steps"] == 65
+
+    # No improvement after check 3: stops at the first check at or after the minimum, best stays early.
+    cb = ConvergenceCallback(str(tmp_path / "b"), patiences=(2,), min_steps=75)
+    _fit(Toy([5.0, 4.0, 3.0] + [9.0] * 10), [cb], max_steps=500)
+    s = cb.summary()["patience"]["2"]
+    assert (s["stop_step"], s["best_step"], s["hit_cap"]) == (80, 30, False)
+
+
+def test_anytime_final_record_is_taken_before_teardown(tmp_path):
+    seen = []
+
+    def evaluate(model):
+        seen.append(model.training)
+        return {"x": 1.0}
+
+    cb = AnytimeEvalCallback(evaluate, base_schedule=(0,))
+    assert "on_fit_end" not in vars(AnytimeEvalCallback)  # Lightning moves the model to CPU before it
+    _fit(Toy(), [cb], max_steps=7)
+    assert [r["step"] for r in cb.records] == [0, 7] and cb.records[-1]["final"]
+
+
 def test_convergence_history_replays_every_check(tmp_path):
     module = Toy([3.0, 2.0, 2.5, 2.6, 2.7])
     cb = ConvergenceCallback(str(tmp_path), patiences=(3,))

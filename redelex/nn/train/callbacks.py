@@ -111,6 +111,10 @@ class ConvergenceCallback(L.Callback):
     for ``primary`` (default: the smallest patience), which is what a chain
     continues from. Training stops when the largest patience fires; a run that
     reaches the Trainer's ``max_steps`` first is flagged ``hit_cap``.
+
+    With ``min_steps``, no patience fires before that optimiser step: the run
+    stops at the first check at or after ``min_steps`` at which ``P`` checks
+    have passed without improvement. The best weights may still be earlier.
     """
 
     def __init__(
@@ -122,8 +126,10 @@ class ConvergenceCallback(L.Callback):
         min_delta: float = 0.0,
         primary: Optional[int] = None,
         also_record: Sequence[str] = (),
+        min_steps: int = 0,
     ):
         super().__init__()
+        self.min_steps = int(min_steps)
         if not patiences or any(p < 1 for p in patiences):
             raise ValueError(f"patiences must be positive integers, got {patiences}")
         if mode not in ("min", "max"):
@@ -196,7 +202,7 @@ class ConvergenceCallback(L.Callback):
             self.since_best += 1
 
         for p in self.patiences:
-            if p not in self.stopped and self.since_best >= p:
+            if p not in self.stopped and self.since_best >= p and step >= self.min_steps:
                 self._freeze(p, step, hit_cap=False)
         if len(self.stopped) == len(self.patiences):
             trainer.should_stop = True
@@ -211,6 +217,7 @@ class ConvergenceCallback(L.Callback):
         return {
             "monitor": self.monitor,
             "mode": self.mode,
+            "min_steps": self.min_steps,
             "primary": self.primary,
             "checks": self.checks,
             "patience": {str(p): self.stopped.get(p) for p in self.patiences},

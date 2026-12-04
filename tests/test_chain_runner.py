@@ -8,10 +8,13 @@ from experiments.continuous_learning.chain_runner import (
     ChainConfig,
     build_context,
     completed_episodes,
+    merge_small_increments,
     parse_args,
+    planned_episodes,
     run_chain,
     training_sources,
 )
+from experiments.continuous_learning.score_chain import metric_value
 from experiments.continuous_learning.modes import ABLATION_ROSTER, MAIN_ROSTER, get_mode
 from redelex.continual.anchors import HOLDOUT_COL, ROW_COL
 
@@ -28,6 +31,8 @@ SMALL = dict(
     anytime_schedule=(0, 10, 25),
     min_initial_rows=128,
     holdout_frac=0.2,
+    selection="holdout",
+    min_steps=0,
     device="cpu",
     max_updates=3,
 )
@@ -45,7 +50,8 @@ _CTX = {}
 
 
 def _ctx(cfg, task_cls=StreamChurnTask):
-    key = (task_cls.__name__, cfg.holdout_frac, cfg.min_initial_rows, cfg.delta_i_days)
+    key = (task_cls.__name__, cfg.holdout_frac, cfg.min_initial_rows, cfg.delta_i_days, cfg.selection,
+           cfg.min_increment_rows, cfg.min_increment_class_rows)
     if key not in _CTX:
         ds = StreamDataset()
         _CTX[key] = build_context(
@@ -279,3 +285,90 @@ def test_a_complete_chain_is_recognised_without_loading_data(tmp_path, monkeypat
     longer = _cfg(tmp_path, mode="incremental", max_updates=3)
     with pytest.raises(AssertionError, match="must not run"):
         run_chain(longer)  # not complete at 3 updates: it must load data and continue
+
+
+NEXT = dict(selection="next_increment", holdout_frac=0.0)
+
+
+def test_next_increment_selection_reports_one_window_later(tmp_path):
+    cfg = _cfg(tmp_path, mode="incremental", **NEXT)
+    ctx = _ctx(cfg)
+    run_chain(cfg, ctx=ctx)
+    rows = pd.read_parquet(cfg.chain_root() / "rows.parquet")
+
+    assert not rows.holdout.any()  # every entity trains
+    for e in _episodes(cfg):
+        i = e["episode"]
+        assert e["selection_source"] == "next_increment"
+        assert e["selection_rows"] == e["deploy_rows"] == int((rows.window == i + 1).sum())
+        assert e["report_rows"] == int((rows.window == i + 2).sum()) > 0
+        primary = str(e["convergence"]["primary"])
+        assert np.isfinite(e["deploy_score"][primary]) and np.isfinite(e["reported_score"][primary])
+        preds = pd.read_parquet(cfg.seed_dir() / f"ep{i:03d}" / "preds.parquet").merge(rows, on=ROW_COL)
+        assert preds.window.min() == i + 1  # nothing earlier than the selection window is scored
+        assert set(rows[ROW_COL][rows.window >= i + 1]) == set(preds[ROW_COL])
+        # The reported score is the one recomputed from the stored predictions of window i + 2.
+        rep = preds[preds.window == i + 2]
+        assert e["reported_score"][primary] == pytest.approx(
+            metric_value(ctx.task.task_type, rep.target.to_numpy(), rep.pred.to_numpy())
+        )
+
+
+def test_next_increment_selection_never_trains_on_the_selection_window(tmp_path):
+    cfg = _cfg(tmp_path, mode="cumulative", **NEXT)
+    ctx = _ctx(cfg)
+    for ep in ctx.plan.episodes:
+        train = ctx.wrapper.trainable(ep.update_time).df
+        lo, _ = ep.deploy_span
+        assert (train[ctx.task.time_col] < lo).all()
+
+
+def test_the_last_update_has_no_report_window_and_is_not_run(tmp_path):
+    cfg = _cfg(tmp_path, mode="incremental", max_updates=None, max_steps=10, anytime=False, **NEXT)
+    ctx = _ctx(cfg)
+    summary = run_chain(cfg, ctx=ctx)
+
+    assert summary["episodes_total"] == summary["episodes_done"] == ctx.plan.num_updates - 1
+    again = run_chain(cfg)  # recognised as complete from chain.json alone
+    assert again["status"] == "complete" and again["ran_now"] == []
+    budget = _cfg(tmp_path, mode="incremental", stop_rule="budget", max_updates=None, **NEXT)
+    assert len(planned_episodes(budget, ctx.plan.episodes)) == ctx.plan.num_updates  # no selection: all run
+
+
+def test_holdout_selection_needs_held_out_entities():
+    with pytest.raises(ValueError, match="holdout_frac"):
+        _ctx_for(_cfg("/unused", selection="holdout", holdout_frac=0.0))
+    with pytest.raises(ValueError, match="unknown selection"):
+        _ctx_for(_cfg("/unused", selection="legacy"))
+
+
+def test_default_increment_is_the_task_window():
+    ctx = _ctx_for(_cfg("/unused", **NEXT))
+    times = ctx.plan.update_times
+    assert all((b - a) == ctx.task.timedelta for a, b in zip(times, times[1:]))
+
+
+def test_merge_small_increments():
+    day = pd.Timestamp("2020-01-01")
+    times = [day + pd.Timedelta(days=10 * k) for k in range(5)]  # increments of 10 days
+    end = day + pd.Timedelta(days=50)
+    # rows per increment: 5, 1, 1, 5, 1
+    counts = [5, 1, 1, 5, 1]
+    anchors = [times[k] + pd.Timedelta(days=1) for k, c in enumerate(counts) for _ in range(c)]
+
+    assert merge_small_increments(times, end, anchors, None, 0, 0) == times
+    # [t0,t1) has 5 -> keep t1; [t1,t2) has 1 -> drop t2; [t1,t3) has 2 -> drop t3; [t1,t4) has 7 -> keep t4;
+    # the final [t4,end) has 1 -> t4 is merged back.
+    assert merge_small_increments(times, end, anchors, None, 5, 0) == [times[0], times[1]]
+    assert merge_small_increments(times, end, anchors, None, 2, 0) == [times[0], times[1], times[3]]
+    # Class rule: positives only in the first and fourth increment.
+    targets = [1, 1, 0, 0, 0] + [0] + [0] + [1, 1, 0, 0, 0] + [0]
+    assert merge_small_increments(times, end, anchors, targets, 1, 2) == [times[0], times[1]]
+    assert merge_small_increments(times, end, anchors, targets, 1, 1) == [times[0], times[1]]
+
+
+def test_merge_rule_changes_the_plan_and_its_hash():
+    plain = _ctx_for(_cfg("/unused", **NEXT))
+    merged = _ctx_for(_cfg("/unused", min_increment_rows=10**6, **NEXT))
+    assert merged.plan.num_updates == 1 < plain.plan.num_updates
+    assert merged.protocol.hash() != plain.protocol.hash()

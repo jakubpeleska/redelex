@@ -8,8 +8,11 @@ independent chains. Each update ``e`` at time ``T_e``:
    chain's previous model for a warm one. A cold regime never loads weights;
 2. trains on rows labelled by ``T_e`` (``t <= T_e - Δw``) that are not held
    out, mixed as the regime says (:mod:`.modes`);
-3. stops on the held-out entities' rows of the whole last episode (loss checked
-   every N optimiser steps, patience P), never on the next window;
+3. selects the checkpoint and stops on the next increment, window ``e + 1``
+   (loss checked every N optimiser steps, patience P after ``min_steps``). That
+   window is therefore the validation window, and the reported score is on the
+   one after it, window ``e + 2``. ``selection="holdout"`` instead stops on
+   held-out entities' rows of the last episode and needs ``holdout_frac > 0``;
 4. scores the rows the analysis needs and writes ``preds.parquet``;
 5. writes ``episode.json`` last, atomically: the commit marker resume reads.
 
@@ -91,7 +94,7 @@ class ChainConfig:
     seed: int
     out_dir: str
     variant: str = "main"
-    # Protocol. None = the task's native value: ΔI = test - val span, stride = Δw.
+    # Protocol. None = the task's own window: ΔI = Δw, stride = Δw.
     # delta_i_days = 0 means "never update after the first" (ΔI = ∞).
     delta_i_days: Optional[float] = None
     # Start the update grid at this date (ISO) instead of the first update with
@@ -102,25 +105,37 @@ class ChainConfig:
     init_model: Optional[str] = None
     anchor_stride_days: Optional[float] = None
     anchor_phase_days: float = 0.0
-    holdout_frac: float = 0.1
+    # No entity is held out by default: every entity trains.
+    holdout_frac: float = 0.0
     min_initial_rows: int = 256
+    # Merge consecutive increments until each has at least this many rows and,
+    # for classification, this many rows of each class (0 = never merge).
+    min_increment_rows: int = 0
+    min_increment_class_rows: int = 0
     # Training.
     lr: float = 1e-3
     batch_size: int = 128
     gnn_channels: int = 128
     gnn_layers: int = 2
     num_neighbors: int = 32
-    max_steps: int = 20_000
+    max_steps: int = 10_000
+    # No patience stops an update before this step.
+    min_steps: int = 2_000
     # Stopping: check every `check_every` steps, or every `check_every_epochs`
     # of an epoch over the training rows (at least `check_min_steps`).
-    check_every: Optional[int] = 50
+    check_every: Optional[int] = 100
     check_every_epochs: Optional[float] = None
     check_min_steps: int = 10
     patiences: tuple = (5, 10)
     monitor: str = "val_loss"
-    # "convergence": stop on held-out loss. "budget": train exactly max_steps
-    # steps, no validation, keep the final weights (RQ4's steps per update B).
+    # "convergence": stop on the selection rows' loss. "budget": train exactly
+    # max_steps steps, no validation, keep the final weights (RQ4's steps per update B).
     stop_rule: str = "convergence"
+    # Rows a "convergence" update selects its checkpoint on. "next_increment": all
+    # rows of window e + 1; the reported score moves to window e + 2 and the last
+    # update, which has no window to report on, is not run. "holdout": held-out
+    # entities' rows of the last episode; the reported score stays on window e + 1.
+    selection: str = "next_increment"
     min_selection_rows: int = 32
     selection_max_rows: Optional[int] = None
     # Reporting.
@@ -185,6 +200,52 @@ def _days(value: Optional[float]) -> Optional[pd.Timedelta]:
     return None if value is None else pd.Timedelta(days=value)
 
 
+def reports_after_selection(cfg: ChainConfig) -> bool:
+    """True when the next increment is used for selection, so the score is reported one later."""
+    if cfg.selection not in ("next_increment", "holdout"):
+        raise ValueError(f"unknown selection {cfg.selection!r}")
+    return cfg.stop_rule != "budget" and cfg.selection == "next_increment"
+
+
+def merge_small_increments(
+    times: list, horizon_end: pd.Timestamp, anchor_times, targets, min_rows: int, min_class_rows: int
+) -> list:
+    """Drop update times until every increment is large enough.
+
+    The increment after update time ``T_k`` holds the anchors in ``[T_k, T_{k+1})``,
+    the last one those in ``[T_last, horizon_end)``. Going forward in time, an
+    update time is kept once the increment before it has ``min_rows`` rows and
+    (``targets`` given) ``min_class_rows`` rows of each class; a final increment
+    that stays too small is merged into the one before it.
+    """
+    if (min_rows <= 0 and min_class_rows <= 0) or len(times) < 2:
+        return list(times)
+    anchor_times = pd.to_datetime(pd.Series(anchor_times)).to_numpy()
+    order = np.argsort(anchor_times, kind="stable")
+    anchor_times = anchor_times[order]
+    positives = None
+    if targets is not None and min_class_rows > 0:
+        positives = np.concatenate([[0], np.cumsum(np.asarray(targets)[order] > 0)])
+
+    def enough(lo, hi) -> bool:
+        a = np.searchsorted(anchor_times, np.datetime64(lo), side="left")
+        b = np.searchsorted(anchor_times, np.datetime64(hi), side="left")
+        if b - a < min_rows:
+            return False
+        if positives is None:
+            return True
+        pos = int(positives[b] - positives[a])
+        return min(pos, (b - a) - pos) >= min_class_rows
+
+    kept = [times[0]]
+    for t in times[1:]:
+        if enough(kept[-1], t):
+            kept.append(t)
+    while len(kept) > 1 and not enough(kept[-1], horizon_end):
+        kept.pop()
+    return kept
+
+
 def first_update_index(wrapper: ContinuousWrapper, times: list, min_rows: int) -> int:
     """First update with at least ``min_rows`` trainable (non-held-out) rows."""
     for i, t in enumerate(times):
@@ -234,7 +295,10 @@ def build_context(
         task, db, anchors, cfg.holdout_frac, salt, cache_path=anchor_cache
     )
 
-    native = dataset.test_timestamp - dataset.val_timestamp
+    reports_after_selection(cfg)  # validates cfg.selection
+    if cfg.selection == "holdout" and cfg.stop_rule != "budget" and not cfg.holdout_frac > 0:
+        raise ValueError("selection='holdout' needs holdout_frac > 0")
+    native = dw
     if cfg.delta_i_days is None:
         delta_i = native
     elif cfg.delta_i_days == 0:
@@ -248,7 +312,14 @@ def build_context(
     times = times[first_update_index(wrapper, times, cfg.min_initial_rows):]
     if delta_i is None:
         times = times[:1]
-    plan = EpisodePlan(tuple(times), horizon_end=anchors.max() + pd.Timedelta(days=1), delta_w=dw)
+    horizon_end = anchors.max() + pd.Timedelta(days=1)
+    full = wrapper.full_table.df
+    times = merge_small_increments(
+        times, horizon_end, full[task.time_col],
+        full[task.target_col] if task.task_type.value == "binary_classification" else None,
+        cfg.min_increment_rows, cfg.min_increment_class_rows,
+    )
+    plan = EpisodePlan(tuple(times), horizon_end=horizon_end, delta_w=dw)
 
     protocol = Protocol(
         dataset=cfg.dataset,
@@ -260,7 +331,9 @@ def build_context(
         holdout_frac=cfg.holdout_frac,
         holdout_salt=salt,
         extra={"min_initial_rows": cfg.min_initial_rows, "first_update": times[0],
-               "first_update_requested": cfg.first_update},
+               "first_update_requested": cfg.first_update, "selection": cfg.selection,
+               "min_increment_rows": cfg.min_increment_rows,
+               "min_increment_class_rows": cfg.min_increment_class_rows, "updates": len(times)},
     )
 
     if col_to_stype is None:
@@ -350,8 +423,13 @@ def _subsample(table: Table, max_rows: Optional[int], key: str) -> Table:
 
 
 def selection_table(ctx: ExperimentContext, cfg: ChainConfig, ep) -> tuple[Table, str]:
-    """Held-out rows of the whole last episode; wider if that is too small."""
+    """Rows an update selects its checkpoint on (see ``ChainConfig.selection``)."""
     w = ctx.wrapper
+    if cfg.selection == "next_increment":
+        sel = w.get_table(*ep.deploy_span, part="all")
+        sel = _subsample(sel, cfg.selection_max_rows, f"{ctx.dataset_name}/{ctx.task_name}/{ep.index}/selection")
+        return sel, "next_increment"
+    # Held-out rows of the whole last episode; wider if that is too small.
     sel = w.trainable(ep.update_time, after=ep.new_after, part="holdout")
     source = "last_episode"
     if len(sel.df) < cfg.min_selection_rows:
@@ -359,6 +437,22 @@ def selection_table(ctx: ExperimentContext, cfg: ChainConfig, ep) -> tuple[Table
         source = "all_labelled_history"
     sel = _subsample(sel, cfg.selection_max_rows, f"{ctx.dataset_name}/{ctx.task_name}/{ep.index}/selection")
     return sel, source
+
+
+def report_table(ctx: ExperimentContext, cfg: ChainConfig, ep) -> Optional[Table]:
+    """Window ``e + 2`` when the next increment is the selection window; None otherwise."""
+    if not reports_after_selection(cfg) or ep.index + 2 > ctx.plan.num_windows:
+        return None
+    return ctx.wrapper.get_table(*ctx.plan.window_bounds(ep.index + 2), part="all")
+
+
+def planned_episodes(cfg: ChainConfig, episodes: list) -> list:
+    """The updates a chain runs: not the last one when it has no window to report on."""
+    if reports_after_selection(cfg) and len(episodes) > 1:
+        episodes = episodes[:-1]
+    if cfg.max_updates is not None:
+        episodes = episodes[: cfg.max_updates]
+    return episodes
 
 
 def _neighbors(cfg: ChainConfig) -> list[int]:
@@ -427,6 +521,7 @@ def run_update(ctx: ExperimentContext, cfg: ChainConfig, mode: ModeSpec, ep, pre
     for name, (table, _) in sources.items():
         assert_no_holdout(table)
     deploy = ctx.wrapper.get_table(*ep.deploy_span, part="all")
+    report = report_table(ctx, cfg, ep)
     if adopt:
         model.to(device)
         torch.save(model.state_dict(), ep_dir / "model.pt")
@@ -434,7 +529,7 @@ def run_update(ctx: ExperimentContext, cfg: ChainConfig, mode: ModeSpec, ep, pre
                                  meter=CostMeterCallback(), convergence=None, anytime_cb=None,
                                  selection=None, selection_source=None, check_every=None,
                                  steps_per_epoch=None, anytime_rows=0, setup_s=time.perf_counter() - t_setup,
-                                 optimizer=None, anchor=None, buffer=None, loss_fn=None)
+                                 optimizer=None, anchor=None, buffer=None, loss_fn=None, report=report)
     n_train = sum(len(t.df) for t, _ in sources.values())
     if n_train == 0:
         raise RuntimeError(f"update {ep.index}: no training rows for {mode.name}")
@@ -459,7 +554,9 @@ def run_update(ctx: ExperimentContext, cfg: ChainConfig, mode: ModeSpec, ep, pre
         raise ValueError(f"unknown stop_rule {cfg.stop_rule!r}")
     selection, selection_source = (None, None) if budget else selection_table(ctx, cfg, ep)
     val_loader = None if budget else make_eval_loader(ctx.data, task, selection, _neighbors(cfg), cfg.eval_batch_size)
-    anytime_table = _subsample(deploy, cfg.anytime_max_rows, f"{ctx.dataset_name}/{ctx.task_name}/{ep.index}/anytime")
+    # The anytime curve follows the reported window; never the one selected on.
+    anytime_table = _subsample(deploy if report is None else report, cfg.anytime_max_rows,
+                               f"{ctx.dataset_name}/{ctx.task_name}/{ep.index}/anytime")
 
     meter = CostMeterCallback(entity_table=task.entity_table, source_counts=train_loader.source_counts)
     convergence = None if budget else ConvergenceCallback(
@@ -468,6 +565,7 @@ def run_update(ctx: ExperimentContext, cfg: ChainConfig, mode: ModeSpec, ep, pre
         monitor=cfg.monitor,
         mode="min" if cfg.monitor == "val_loss" or cfg.monitor.endswith("mae") else "max",
         also_record=(f"val_{metric_name(task.task_type)}", "val_loss"),
+        min_steps=min(cfg.min_steps, cfg.max_steps),
     )
     callbacks = [meter] + ([] if budget else [convergence])
     anytime_cb = None
@@ -540,16 +638,20 @@ def run_update(ctx: ExperimentContext, cfg: ChainConfig, mode: ModeSpec, ep, pre
                              meter=meter, convergence=convergence, anytime_cb=anytime_cb,
                              selection=selection, selection_source=selection_source, check_every=check_every,
                              steps_per_epoch=steps_per_epoch, anytime_rows=len(anytime_table.df), setup_s=setup_s,
-                             optimizer=optimizer, anchor=anchor, buffer=buffer, loss_fn=lightning_model.loss_fn)
+                             optimizer=optimizer, anchor=anchor, buffer=buffer, loss_fn=lightning_model.loss_fn,
+                             report=report)
 
 
 def _score_and_record(ctx, cfg, mode, ep, ep_dir, model, deploy, seed, loaded, *, sources, meter, convergence,
                       anytime_cb, selection, selection_source, check_every, steps_per_epoch, anytime_rows,
-                      setup_s, optimizer, anchor, buffer, loss_fn) -> dict:
+                      setup_s, optimizer, anchor, buffer, loss_fn, report=None) -> dict:
     task, device = ctx.task, ctx.device
     t_score = time.perf_counter()
 
-    mask = needed_rows(ctx.rows, ep.index, cfg.stale_windows)
+    stale = cfg.stale_windows
+    if stale is not None and report is not None:
+        stale = max(stale, 1)  # the reported window is one past the deploy window
+    mask = needed_rows(ctx.rows, ep.index, stale)
     score_rows = ctx.wrapper.full_table.df[ROW_COL].isin(ctx.rows[ROW_COL][mask])
     to_score = Table(
         df=ctx.wrapper.full_table.df[score_rows.to_numpy()].reset_index(drop=True),
@@ -561,16 +663,27 @@ def _score_and_record(ctx, cfg, mode, ep, ep_dir, model, deploy, seed, loaded, *
     pd.DataFrame({ROW_COL: to_score.df[ROW_COL].to_numpy(), "pred": pred}).to_parquet(ep_dir / "preds.parquet", index=False)
 
     # Every other patience: its own next-window predictions (sensitivity of the stopping rule).
-    deploy_scores = {}
+    def _score(table, values):
+        return metric_value(task.task_type, table.df[task.target_col], values)
+
+    def _concat(tables):
+        return Table(df=pd.concat([t.df for t in tables], ignore_index=True),
+                     fkey_col_to_pkey_table=deploy.fkey_col_to_pkey_table,
+                     pkey_col=deploy.pkey_col, time_col=deploy.time_col)
+
+    both = deploy if report is None else _concat([deploy, report])
+    deploy_scores, report_scores = {}, {}
     for p in (convergence.patiences if convergence is not None else ()):
         path = ep_dir / f"best_P{p}.pt"
         if p != convergence.primary and path.exists():
             model.load_state_dict(torch.load(path, map_location="cpu"))
-            pp = predict_table(model, ctx.data, task, deploy, _neighbors(cfg), cfg.eval_batch_size, device)
-            pd.DataFrame({ROW_COL: deploy.df[ROW_COL].to_numpy(), "pred": pp}).to_parquet(
+            pp = predict_table(model, ctx.data, task, both, _neighbors(cfg), cfg.eval_batch_size, device)
+            pd.DataFrame({ROW_COL: both.df[ROW_COL].to_numpy(), "pred": pp}).to_parquet(
                 ep_dir / f"preds_P{p}.parquet", index=False
             )
-            deploy_scores[str(p)] = metric_value(task.task_type, deploy.df[task.target_col], pp)
+            deploy_scores[str(p)] = _score(deploy, pp[: len(deploy.df)])
+            if report is not None:
+                report_scores[str(p)] = _score(report, pp[len(deploy.df):])
     model.load_state_dict(torch.load(ep_dir / "model.pt", map_location="cpu"))
     cl_state = None
     if anchor is not None or buffer is not None:
@@ -597,9 +710,9 @@ def _score_and_record(ctx, cfg, mode, ep, ep_dir, model, deploy, seed, loaded, *
                     "buffer_seen": buffer.seen if buffer is not None else None}
     deploy_pred = pd.Series(pred, index=to_score.df[ROW_COL].to_numpy())
     primary = str(convergence.primary) if convergence is not None else "final"
-    deploy_scores[primary] = metric_value(
-        task.task_type, deploy.df[task.target_col], deploy_pred.reindex(deploy.df[ROW_COL]).to_numpy()
-    )
+    deploy_scores[primary] = _score(deploy, deploy_pred.reindex(deploy.df[ROW_COL]).to_numpy())
+    if report is not None:
+        report_scores[primary] = _score(report, deploy_pred.reindex(report.df[ROW_COL]).to_numpy())
     meter.add("scoring", time.perf_counter() - t_score)
     meter.add("setup", setup_s)
     (ep_dir / "best_running.pt").unlink(missing_ok=True)
@@ -625,13 +738,17 @@ def _score_and_record(ctx, cfg, mode, ep, ep_dir, model, deploy, seed, loaded, *
         "selection_entities": None if selection is None else int(selection.df[task.entity_col].nunique()),
         "selection_source": selection_source,
         "deploy_rows": len(deploy.df),
+        "report_rows": None if report is None else len(report.df),
         "scored_rows": len(to_score.df),
         "check_every": check_every,
         "final_lr": None if optimizer is None else float(optimizer.param_groups[0]["lr"]),
         "cl_state": cl_state,
         "steps_per_epoch": steps_per_epoch,
         "metric": metric_name(task.task_type),
+        # deploy_score: window e + 1. It is the validation score when that window was
+        # selected on; reported_score (window e + 2) is then the unbiased one.
         "deploy_score": deploy_scores,
+        "reported_score": report_scores if report is not None else None,
         "convergence": None if convergence is None else convergence.summary(),
         "cost": meter.summary(),
         "anytime": anytime_cb.records if anytime_cb is not None else [],
@@ -679,7 +796,8 @@ def run_chain(cfg: ChainConfig, ctx: Optional[ExperimentContext] = None, **build
 # Config fields that define a chain's protocol and extent: if they match the
 # recorded chain.json, a chain whose every update is committed is complete.
 _IDENTITY_FIELDS = ("dataset", "task", "mode", "seed", "variant", "delta_i_days", "anchor_stride_days",
-                    "anchor_phase_days", "holdout_frac", "min_initial_rows", "first_update", "max_updates")
+                    "anchor_phase_days", "holdout_frac", "min_initial_rows", "first_update", "max_updates",
+                    "selection", "stop_rule", "min_increment_rows", "min_increment_class_rows")
 
 
 def _already_complete(cfg: ChainConfig) -> Optional[dict]:
@@ -691,7 +809,7 @@ def _already_complete(cfg: ChainConfig) -> Optional[dict]:
     stored = meta.get("config", {})
     if any(stored.get(f) != getattr(cfg, f) for f in _IDENTITY_FIELDS):
         return None
-    n = len(meta["update_times"]) if cfg.max_updates is None else min(cfg.max_updates, len(meta["update_times"]))
+    n = len(planned_episodes(cfg, meta["update_times"]))
     try:
         done = completed_episodes(cfg.seed_dir(), meta["protocol_hash"])
     except RuntimeError:
@@ -722,9 +840,7 @@ def _run_chain(cfg: ChainConfig, mode: ModeSpec, ctx: Optional[ExperimentContext
             raise RuntimeError(f"{meta_path}: protocol changed ({old['protocol_hash']} -> {chain_meta['protocol_hash']})")
     _atomic_json(meta_path, chain_meta)
 
-    episodes = ctx.plan.episodes
-    if cfg.max_updates is not None:
-        episodes = episodes[: cfg.max_updates]
+    episodes = planned_episodes(cfg, ctx.plan.episodes)
     done = completed_episodes(seed_dir, ctx.protocol.hash())
     deadline = cfg.deadline or _slurm_deadline()
     durations = []
@@ -783,7 +899,8 @@ def parse_args(argv=None) -> ChainConfig:
     for name in ("patiences", "anytime_schedule"):
         args[name] = tuple(args[name])
     for name in ("check_every", "selection_max_rows", "stale_windows", "max_updates", "torch_threads",
-                 "anytime_every", "plateau_patience"):
+                 "anytime_every", "plateau_patience", "min_steps", "min_increment_rows",
+                 "min_increment_class_rows"):
         if args.get(name) is not None:
             args[name] = int(args[name])
     return ChainConfig(**args)
