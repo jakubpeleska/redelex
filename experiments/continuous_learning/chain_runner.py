@@ -9,12 +9,20 @@ independent chains. Each update ``e`` at time ``T_e``:
 2. trains on rows labelled by ``T_e`` (``t <= T_e - Δw``) that are not held
    out, mixed as the regime says (:mod:`.modes`);
 3. selects the checkpoint and stops on the next increment, window ``e + 1``
-   (loss checked every N optimiser steps, patience P after ``min_steps``). That
-   window is therefore the validation window, and the reported score is on the
-   one after it, window ``e + 2``. ``selection="holdout"`` instead stops on
-   held-out entities' rows of the last episode and needs ``holdout_frac > 0``;
+   (loss checked every N optimiser steps, patience P after a minimum number of
+   steps). That window is therefore the validation window, and the reported
+   score is on the one after it, window ``e + 2``. A window with no rows, or
+   with one class only, has no metric: the next window that has one is used
+   instead, and the skipped windows are counted. ``selection="holdout"``
+   instead stops on held-out entities' rows of the last episode;
 4. scores the rows the analysis needs and writes ``preds.parquet``;
 5. writes ``episode.json`` last, atomically: the commit marker resume reads.
+
+The first update is the first grid time with ``min_initial_rows`` labelled rows
+(the earliest increments are merged into it); after it the step is constant.
+The last update is the one at ``last_update`` (default: the dataset's
+``val_timestamp``). An update whose increment adds no labelled row trains
+nothing: the previous model carries over at no cost.
 
 Layout::
 
@@ -30,11 +38,13 @@ import json
 import logging
 import os
 import random
+import shutil
 import sys
 import time
 import warnings
 import zlib
 from dataclasses import asdict, dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Optional
 
@@ -107,11 +117,12 @@ class ChainConfig:
     anchor_phase_days: float = 0.0
     # No entity is held out by default: every entity trains.
     holdout_frac: float = 0.0
-    min_initial_rows: int = 256
-    # Merge consecutive increments until each has at least this many rows and,
-    # for classification, this many rows of each class (0 = never merge).
-    min_increment_rows: int = 0
-    min_increment_class_rows: int = 0
+    # The first update is the first grid time with this many labelled rows: the
+    # earliest increments are merged into the first episode. Nothing is merged later.
+    min_initial_rows: int = 1000
+    # No update runs after this time: "val" = the dataset's val_timestamp, an ISO
+    # date, or None for the end of the data. Later windows are still scored on.
+    last_update: Optional[str] = "val"
     # Training.
     lr: float = 1e-3
     batch_size: int = 128
@@ -119,8 +130,14 @@ class ChainConfig:
     gnn_layers: int = 2
     num_neighbors: int = 32
     max_steps: int = 10_000
-    # No patience stops an update before this step.
+    # Wall-clock cap of one update's fit, in hours (None = no cap).
+    max_hours: Optional[float] = 6.0
+    # No patience stops an update before min(min_steps, max(min_steps_floor,
+    # min_new_passes passes over the newly labelled rows)); min_new_passes = None
+    # makes it min_steps for every update.
     min_steps: int = 2_000
+    min_steps_floor: int = 200
+    min_new_passes: Optional[float] = 10.0
     # Stopping: check every `check_every` steps, or every `check_every_epochs`
     # of an epoch over the training rows (at least `check_min_steps`).
     check_every: Optional[int] = 100
@@ -137,7 +154,8 @@ class ChainConfig:
     # entities' rows of the last episode; the reported score stays on window e + 1.
     selection: str = "next_increment"
     min_selection_rows: int = 32
-    selection_max_rows: Optional[int] = None
+    # Selection rows are sampled once per window, the same for every regime and seed.
+    selection_max_rows: Optional[int] = 10_000
     # Reporting.
     anytime: bool = True
     anytime_max_rows: int = 25_000
@@ -188,6 +206,10 @@ class ExperimentContext:
     protocol: Protocol
     rows: pd.DataFrame
     device: torch.device
+    # No update after this time (None: updates run to the end of the data).
+    last_update: Optional[pd.Timestamp] = None
+    # defined[j]: window j has rows and, for classification, both classes.
+    defined: Optional[np.ndarray] = None
 
 
 def _device(name: str) -> torch.device:
@@ -207,43 +229,45 @@ def reports_after_selection(cfg: ChainConfig) -> bool:
     return cfg.stop_rule != "budget" and cfg.selection == "next_increment"
 
 
-def merge_small_increments(
-    times: list, horizon_end: pd.Timestamp, anchor_times, targets, min_rows: int, min_class_rows: int
-) -> list:
-    """Drop update times until every increment is large enough.
+def defined_windows(rows: pd.DataFrame, num_windows: int, classification: bool) -> np.ndarray:
+    """``out[j]``: window ``j`` (1-based) has a metric: rows and, for classification, both classes."""
+    window = rows["window"].to_numpy()
+    n = np.bincount(window, minlength=num_windows + 1)[: num_windows + 1]
+    ok = n > 0
+    if classification:
+        pos = np.bincount(window, weights=(rows["target"].to_numpy() > 0), minlength=num_windows + 1)[: num_windows + 1]
+        ok &= (pos > 0) & (pos < n)
+    ok[0] = False
+    return ok
 
-    The increment after update time ``T_k`` holds the anchors in ``[T_k, T_{k+1})``,
-    the last one those in ``[T_last, horizon_end)``. Going forward in time, an
-    update time is kept once the increment before it has ``min_rows`` rows and
-    (``targets`` given) ``min_class_rows`` rows of each class; a final increment
-    that stays too small is merged into the one before it.
+
+def eval_windows(ctx: ExperimentContext, cfg: ChainConfig, ep) -> tuple[Optional[int], Optional[int]]:
+    """Windows of an update: (deployed on, reported on), each the next one with a metric.
+
+    The first is the first defined window from ``e + 1``: the selection window
+    under next-increment selection, the reported one otherwise. The second is the
+    first defined window after it (None unless the next increment is selected on).
     """
-    if (min_rows <= 0 and min_class_rows <= 0) or len(times) < 2:
-        return list(times)
-    anchor_times = pd.to_datetime(pd.Series(anchor_times)).to_numpy()
-    order = np.argsort(anchor_times, kind="stable")
-    anchor_times = anchor_times[order]
-    positives = None
-    if targets is not None and min_class_rows > 0:
-        positives = np.concatenate([[0], np.cumsum(np.asarray(targets)[order] > 0)])
+    n = ctx.plan.num_windows
 
-    def enough(lo, hi) -> bool:
-        a = np.searchsorted(anchor_times, np.datetime64(lo), side="left")
-        b = np.searchsorted(anchor_times, np.datetime64(hi), side="left")
-        if b - a < min_rows:
-            return False
-        if positives is None:
-            return True
-        pos = int(positives[b] - positives[a])
-        return min(pos, (b - a) - pos) >= min_class_rows
+    def following(j: int) -> Optional[int]:
+        while j <= n and not ctx.defined[j]:
+            j += 1
+        return j if j <= n else None
 
-    kept = [times[0]]
-    for t in times[1:]:
-        if enough(kept[-1], t):
-            kept.append(t)
-    while len(kept) > 1 and not enough(kept[-1], horizon_end):
-        kept.pop()
-    return kept
+    first = following(ep.index + 1)
+    if first is None or not reports_after_selection(cfg):
+        return first, None
+    return first, following(first + 1)
+
+
+def min_steps_for(cfg: ChainConfig, new_rows: int) -> int:
+    """Step before which no patience stops an update that adds ``new_rows`` labelled rows."""
+    steps = cfg.min_steps
+    if cfg.min_new_passes is not None:
+        passes = int(np.ceil(cfg.min_new_passes * new_rows / cfg.batch_size))
+        steps = min(cfg.min_steps, max(cfg.min_steps_floor, passes))
+    return min(steps, cfg.max_steps)
 
 
 def first_update_index(wrapper: ContinuousWrapper, times: list, min_rows: int) -> int:
@@ -261,11 +285,14 @@ def build_context(
     task=None,
     text_embedder=None,
     col_to_stype: Optional[dict] = None,
+    graph: bool = True,
 ) -> ExperimentContext:
     """Load data once: database, task table on the anchor grid, graph, plan.
 
     ``dataset``, ``task``, ``text_embedder`` and ``col_to_stype`` can be
     injected (tests, notebooks); otherwise they come from relbench and the cache.
+    ``graph=False`` stops before the graph is built: the context then has the
+    plan and the task rows only, which is all that planning and counting need.
     """
     from redelex.data import make_pkey_fkey_graph
 
@@ -313,13 +340,13 @@ def build_context(
     if delta_i is None:
         times = times[:1]
     horizon_end = anchors.max() + pd.Timedelta(days=1)
-    full = wrapper.full_table.df
-    times = merge_small_increments(
-        times, horizon_end, full[task.time_col],
-        full[task.target_col] if task.task_type.value == "binary_classification" else None,
-        cfg.min_increment_rows, cfg.min_increment_class_rows,
-    )
     plan = EpisodePlan(tuple(times), horizon_end=horizon_end, delta_w=dw)
+    if cfg.last_update is None or str(cfg.last_update).lower() == "none":
+        last_update = None
+    elif cfg.last_update == "val":
+        last_update = pd.Timestamp(dataset.val_timestamp)
+    else:
+        last_update = pd.Timestamp(cfg.last_update)
 
     protocol = Protocol(
         dataset=cfg.dataset,
@@ -332,10 +359,14 @@ def build_context(
         holdout_salt=salt,
         extra={"min_initial_rows": cfg.min_initial_rows, "first_update": times[0],
                "first_update_requested": cfg.first_update, "selection": cfg.selection,
-               "min_increment_rows": cfg.min_increment_rows,
-               "min_increment_class_rows": cfg.min_increment_class_rows, "updates": len(times)},
+               "last_update": last_update, "updates": len(times)},
     )
 
+    rows = rows_frame(wrapper.full_table, task, plan)
+    defined = defined_windows(rows, plan.num_windows, task.task_type.value == "binary_classification")
+    if not graph:
+        return ExperimentContext(cfg.dataset, cfg.task, task, db, wrapper, None, {}, plan, protocol, rows,
+                                 _device("cpu"), last_update=last_update, defined=defined)
     if col_to_stype is None:
         from experiments.continuous_learning.utils import get_attribute_schema
 
@@ -351,9 +382,9 @@ def build_context(
         text_embedder=text_embedder,
         cache_dir=graph_cache,
     )
-    rows = rows_frame(wrapper.full_table, task, plan)
     return ExperimentContext(
-        cfg.dataset, cfg.task, task, db, wrapper, data, col_stats, plan, protocol, rows, _device(cfg.device)
+        cfg.dataset, cfg.task, task, db, wrapper, data, col_stats, plan, protocol, rows, _device(cfg.device),
+        last_update=last_update, defined=defined,
     )
 
 
@@ -422,12 +453,18 @@ def _subsample(table: Table, max_rows: Optional[int], key: str) -> Table:
     )
 
 
-def selection_table(ctx: ExperimentContext, cfg: ChainConfig, ep) -> tuple[Table, str]:
+def _window_table(ctx: ExperimentContext, window: Optional[int]) -> Optional[Table]:
+    if window is None:
+        return None
+    return ctx.wrapper.get_table(*ctx.plan.window_bounds(window), part="all")
+
+
+def selection_table(ctx: ExperimentContext, cfg: ChainConfig, ep, deploy: Table, window: int) -> tuple[Table, str]:
     """Rows an update selects its checkpoint on (see ``ChainConfig.selection``)."""
     w = ctx.wrapper
     if cfg.selection == "next_increment":
-        sel = w.get_table(*ep.deploy_span, part="all")
-        sel = _subsample(sel, cfg.selection_max_rows, f"{ctx.dataset_name}/{ctx.task_name}/{ep.index}/selection")
+        # Keyed by the window: every regime, seed and update that selects on it sees the same rows.
+        sel = _subsample(deploy, cfg.selection_max_rows, f"{ctx.dataset_name}/{ctx.task_name}/w{window}/selection")
         return sel, "next_increment"
     # Held-out rows of the whole last episode; wider if that is too small.
     sel = w.trainable(ep.update_time, after=ep.new_after, part="holdout")
@@ -439,20 +476,39 @@ def selection_table(ctx: ExperimentContext, cfg: ChainConfig, ep) -> tuple[Table
     return sel, source
 
 
-def report_table(ctx: ExperimentContext, cfg: ChainConfig, ep) -> Optional[Table]:
-    """Window ``e + 2`` when the next increment is the selection window; None otherwise."""
-    if not reports_after_selection(cfg) or ep.index + 2 > ctx.plan.num_windows:
+def planned_episodes(ctx: ExperimentContext, cfg: ChainConfig, limit: bool = True) -> list:
+    """The updates a chain runs.
+
+    Not those after ``last_update``, and not those without a window to be scored
+    on: under next-increment selection an update needs two defined windows after
+    it (a plan with a single update keeps it and reports nothing).
+    """
+    need_report = reports_after_selection(cfg) and ctx.plan.num_updates > 1
+    out = []
+    for ep in ctx.plan.episodes:
+        if ctx.last_update is not None and ep.update_time > ctx.last_update:
+            break
+        first, report = eval_windows(ctx, cfg, ep)
+        if first is None or (need_report and report is None):
+            break
+        out.append(ep)
+    if limit and cfg.max_updates is not None:
+        out = out[: cfg.max_updates]
+    return out
+
+
+def last_scored_window(ctx: ExperimentContext, cfg: ChainConfig) -> Optional[int]:
+    """Last window any model of the chain is scored on: the last update's reported one.
+
+    None when updates run to the end of the data (every later window is scored).
+    """
+    if ctx.last_update is None:
         return None
-    return ctx.wrapper.get_table(*ctx.plan.window_bounds(ep.index + 2), part="all")
-
-
-def planned_episodes(cfg: ChainConfig, episodes: list) -> list:
-    """The updates a chain runs: not the last one when it has no window to report on."""
-    if reports_after_selection(cfg) and len(episodes) > 1:
-        episodes = episodes[:-1]
-    if cfg.max_updates is not None:
-        episodes = episodes[: cfg.max_updates]
-    return episodes
+    eps = planned_episodes(ctx, cfg, limit=False)
+    if not eps:
+        return None
+    first, report = eval_windows(ctx, cfg, eps[-1])
+    return report if report is not None else first
 
 
 def _neighbors(cfg: ChainConfig) -> list[int]:
@@ -469,6 +525,14 @@ def _atomic_json(path: Path, payload: dict) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, indent=2, default=str))
     tmp.replace(path)
+
+
+def _link_or_copy(src: Path, dst: Path) -> None:
+    dst.unlink(missing_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copyfile(src, dst)
 
 
 class _SeedAudit(L.Callback):
@@ -517,19 +581,35 @@ def run_update(ctx: ExperimentContext, cfg: ChainConfig, mode: ModeSpec, ep, pre
         anchor = (ParameterAnchor.from_state_dict(state["anchor"]) if state.get("anchor")
                   else ParameterAnchor(lam=mode.ewc_lambda, gamma=0.9))
 
-    sources = {} if adopt else training_sources(ctx, mode, ep, buffer=buffer)
+    # An increment that adds no labelled row is not an update: the previous model
+    # carries over, whatever the regime, at no training cost.
+    new_rows = len(ctx.wrapper.trainable(ep.update_time, after=ep.new_after).df)
+    carry = not adopt and new_rows == 0 and prev_model is not None
+    if carry:  # the plain previous weights, also for shrink-and-perturb
+        model.load_state_dict(torch.load(prev_model, map_location="cpu"))
+    sources = {} if adopt or carry else training_sources(ctx, mode, ep, buffer=buffer)
     for name, (table, _) in sources.items():
         assert_no_holdout(table)
-    deploy = ctx.wrapper.get_table(*ep.deploy_span, part="all")
-    report = report_table(ctx, cfg, ep)
-    if adopt:
+    windows = eval_windows(ctx, cfg, ep)
+    deploy, report = _window_table(ctx, windows[0]), _window_table(ctx, windows[1])
+    if adopt or carry:
         model.to(device)
-        torch.save(model.state_dict(), ep_dir / "model.pt")
-        return _score_and_record(ctx, cfg, mode, ep, ep_dir, model, deploy, seed, loaded, sources=sources,
-                                 meter=CostMeterCallback(), convergence=None, anytime_cb=None,
-                                 selection=None, selection_source=None, check_every=None,
-                                 steps_per_epoch=None, anytime_rows=0, setup_s=time.perf_counter() - t_setup,
-                                 optimizer=None, anchor=None, buffer=None, loss_fn=None, report=report)
+        if carry:
+            _link_or_copy(prev_model, ep_dir / "model.pt")  # the same weights: no second copy on disk
+        else:
+            torch.save(model.state_dict(), ep_dir / "model.pt")
+        record = _score_and_record(ctx, cfg, mode, ep, ep_dir, model, deploy, seed, adopt or carry, sources=sources,
+                                   meter=CostMeterCallback(), convergence=None, anytime_cb=None,
+                                   selection=None, selection_source=None, check_every=None,
+                                   steps_per_epoch=None, anytime_rows=0, setup_s=time.perf_counter() - t_setup,
+                                   optimizer=None, anchor=None, buffer=None, loss_fn=None, report=report,
+                                   windows=windows, n_new=new_rows)
+        if carry:
+            record["carried_over"] = True
+            if state:
+                _link_or_copy(prev_model.parent / "cl_state.pt", ep_dir / "cl_state.pt")
+                record["cl_state"] = {"carried_over": True}
+        return record
     n_train = sum(len(t.df) for t, _ in sources.values())
     if n_train == 0:
         raise RuntimeError(f"update {ep.index}: no training rows for {mode.name}")
@@ -552,7 +632,7 @@ def run_update(ctx: ExperimentContext, cfg: ChainConfig, mode: ModeSpec, ep, pre
     budget = cfg.stop_rule == "budget"
     if cfg.stop_rule not in ("convergence", "budget"):
         raise ValueError(f"unknown stop_rule {cfg.stop_rule!r}")
-    selection, selection_source = (None, None) if budget else selection_table(ctx, cfg, ep)
+    selection, selection_source = (None, None) if budget else selection_table(ctx, cfg, ep, deploy, windows[0])
     val_loader = None if budget else make_eval_loader(ctx.data, task, selection, _neighbors(cfg), cfg.eval_batch_size)
     # The anytime curve follows the reported window; never the one selected on.
     anytime_table = _subsample(deploy if report is None else report, cfg.anytime_max_rows,
@@ -565,7 +645,7 @@ def run_update(ctx: ExperimentContext, cfg: ChainConfig, mode: ModeSpec, ep, pre
         monitor=cfg.monitor,
         mode="min" if cfg.monitor == "val_loss" or cfg.monitor.endswith("mae") else "max",
         also_record=(f"val_{metric_name(task.task_type)}", "val_loss"),
-        min_steps=min(cfg.min_steps, cfg.max_steps),
+        min_steps=min_steps_for(cfg, new_rows),
     )
     callbacks = [meter] + ([] if budget else [convergence])
     anytime_cb = None
@@ -614,6 +694,7 @@ def run_update(ctx: ExperimentContext, cfg: ChainConfig, mode: ModeSpec, ep, pre
                   else dict(val_check_interval=check_every, check_val_every_n_epoch=None))
     trainer = L.Trainer(
         max_steps=cfg.max_steps,
+        max_time=None if cfg.max_hours is None else timedelta(hours=float(cfg.max_hours)),
         **val_kwargs,
         accelerator=device.type,
         devices=1,
@@ -639,19 +720,24 @@ def run_update(ctx: ExperimentContext, cfg: ChainConfig, mode: ModeSpec, ep, pre
                              selection=selection, selection_source=selection_source, check_every=check_every,
                              steps_per_epoch=steps_per_epoch, anytime_rows=len(anytime_table.df), setup_s=setup_s,
                              optimizer=optimizer, anchor=anchor, buffer=buffer, loss_fn=lightning_model.loss_fn,
-                             report=report)
+                             report=report, windows=windows, n_new=new_rows)
 
 
 def _score_and_record(ctx, cfg, mode, ep, ep_dir, model, deploy, seed, loaded, *, sources, meter, convergence,
                       anytime_cb, selection, selection_source, check_every, steps_per_epoch, anytime_rows,
-                      setup_s, optimizer, anchor, buffer, loss_fn, report=None) -> dict:
+                      setup_s, optimizer, anchor, buffer, loss_fn, report=None, windows=(None, None),
+                      n_new=None) -> dict:
     task, device = ctx.task, ctx.device
     t_score = time.perf_counter()
 
-    stale = cfg.stale_windows
-    if stale is not None and report is not None:
-        stale = max(stale, 1)  # the reported window is one past the deploy window
-    mask = needed_rows(ctx.rows, ep.index, stale)
+    # Score windows e + 1 .. hi: at least through this update's reported window, at
+    # most through the chain's last scored one; all later windows when neither binds.
+    own = windows[1] if windows[1] is not None else windows[0]
+    hi = None if cfg.stale_windows is None else max(ep.index + 1 + cfg.stale_windows, own)
+    final = last_scored_window(ctx, cfg)
+    if final is not None:
+        hi = final if hi is None else min(hi, final)
+    mask = needed_rows(ctx.rows, ep.index, None if hi is None else hi - (ep.index + 1))
     score_rows = ctx.wrapper.full_table.df[ROW_COL].isin(ctx.rows[ROW_COL][mask])
     to_score = Table(
         df=ctx.wrapper.full_table.df[score_rows.to_numpy()].reset_index(drop=True),
@@ -724,7 +810,14 @@ def _score_and_record(ctx, cfg, mode, ep, ep_dir, model, deploy, seed, loaded, *
     return {
         "episode": ep.index,
         "update_time": ep.update_time,
-        "deploy_span": list(ep.deploy_span),
+        "deploy_span": list(ctx.plan.window_bounds(windows[0])),
+        "deploy_window": windows[0],
+        "report_window": windows[1],
+        # Windows without a metric that were passed over to reach the two above.
+        "skipped_windows": (windows[1] if windows[1] is not None else windows[0]) - ep.index
+                           - (2 if windows[1] is not None else 1),
+        "new_rows": n_new,
+        "carried_over": False,
         "mode": mode.name,
         "seed": cfg.seed,
         "update_seed": seed,
@@ -745,8 +838,8 @@ def _score_and_record(ctx, cfg, mode, ep, ep_dir, model, deploy, seed, loaded, *
         "cl_state": cl_state,
         "steps_per_epoch": steps_per_epoch,
         "metric": metric_name(task.task_type),
-        # deploy_score: window e + 1. It is the validation score when that window was
-        # selected on; reported_score (window e + 2) is then the unbiased one.
+        # deploy_score: on deploy_window. It is the validation score when that window was
+        # selected on; reported_score (on report_window) is then the unbiased one.
         "deploy_score": deploy_scores,
         "reported_score": report_scores if report is not None else None,
         "convergence": None if convergence is None else convergence.summary(),
@@ -797,7 +890,7 @@ def run_chain(cfg: ChainConfig, ctx: Optional[ExperimentContext] = None, **build
 # recorded chain.json, a chain whose every update is committed is complete.
 _IDENTITY_FIELDS = ("dataset", "task", "mode", "seed", "variant", "delta_i_days", "anchor_stride_days",
                     "anchor_phase_days", "holdout_frac", "min_initial_rows", "first_update", "max_updates",
-                    "selection", "stop_rule", "min_increment_rows", "min_increment_class_rows")
+                    "selection", "stop_rule", "last_update")
 
 
 def _already_complete(cfg: ChainConfig) -> Optional[dict]:
@@ -809,7 +902,9 @@ def _already_complete(cfg: ChainConfig) -> Optional[dict]:
     stored = meta.get("config", {})
     if any(stored.get(f) != getattr(cfg, f) for f in _IDENTITY_FIELDS):
         return None
-    n = len(planned_episodes(cfg, meta["update_times"]))
+    if "planned_updates" not in meta:
+        return None
+    n = meta["planned_updates"] if cfg.max_updates is None else min(meta["planned_updates"], cfg.max_updates)
     try:
         done = completed_episodes(cfg.seed_dir(), meta["protocol_hash"])
     except RuntimeError:
@@ -832,7 +927,9 @@ def _run_chain(cfg: ChainConfig, mode: ModeSpec, ctx: Optional[ExperimentContext
     if not rows_path.exists():
         write_rows_table(rows_path, ctx.rows)
     chain_meta = {"config": asdict(cfg), "protocol": ctx.protocol.as_dict(), "protocol_hash": ctx.protocol.hash(),
-                  "update_times": [str(t) for t in ctx.plan.update_times], "horizon_end": str(ctx.plan.horizon_end)}
+                  "update_times": [str(t) for t in ctx.plan.update_times], "horizon_end": str(ctx.plan.horizon_end),
+                  "planned_updates": len(planned_episodes(ctx, cfg, limit=False)),
+                  "last_scored_window": last_scored_window(ctx, cfg)}
     meta_path = seed_dir / "chain.json"
     if meta_path.exists():
         old = json.loads(meta_path.read_text())
@@ -840,7 +937,7 @@ def _run_chain(cfg: ChainConfig, mode: ModeSpec, ctx: Optional[ExperimentContext
             raise RuntimeError(f"{meta_path}: protocol changed ({old['protocol_hash']} -> {chain_meta['protocol_hash']})")
     _atomic_json(meta_path, chain_meta)
 
-    episodes = planned_episodes(cfg, ctx.plan.episodes)
+    episodes = planned_episodes(ctx, cfg)
     done = completed_episodes(seed_dir, ctx.protocol.hash())
     deadline = cfg.deadline or _slurm_deadline()
     durations = []
@@ -889,8 +986,8 @@ def parse_args(argv=None) -> ChainConfig:
             p.add_argument(flag, type=lambda s: s.lower() in ("1", "true", "yes"), default=value)
         elif isinstance(value, tuple):
             p.add_argument(flag, type=int, nargs="+", default=list(value))
-        elif value is None and name in ("mlflow_uri", "mlflow_experiment", "first_update", "init_model"):
-            p.add_argument(flag, type=lambda s: None if s.lower() == "none" else s, default=None)
+        elif name in ("mlflow_uri", "mlflow_experiment", "first_update", "init_model", "last_update"):
+            p.add_argument(flag, type=lambda s: None if s.lower() == "none" else s, default=value)
         elif value is None:
             p.add_argument(flag, type=lambda s: None if s.lower() == "none" else float(s), default=None)
         else:
@@ -899,8 +996,7 @@ def parse_args(argv=None) -> ChainConfig:
     for name in ("patiences", "anytime_schedule"):
         args[name] = tuple(args[name])
     for name in ("check_every", "selection_max_rows", "stale_windows", "max_updates", "torch_threads",
-                 "anytime_every", "plateau_patience", "min_steps", "min_increment_rows",
-                 "min_increment_class_rows"):
+                 "anytime_every", "plateau_patience", "min_steps", "min_steps_floor"):
         if args.get(name) is not None:
             args[name] = int(args[name])
     return ChainConfig(**args)

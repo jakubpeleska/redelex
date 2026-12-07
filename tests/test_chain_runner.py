@@ -3,12 +3,15 @@ import json
 import numpy as np
 import pandas as pd
 import pytest
+import torch
 
 from experiments.continuous_learning.chain_runner import (
     ChainConfig,
     build_context,
     completed_episodes,
-    merge_small_increments,
+    defined_windows,
+    eval_windows,
+    min_steps_for,
     parse_args,
     planned_episodes,
     run_chain,
@@ -33,6 +36,7 @@ SMALL = dict(
     holdout_frac=0.2,
     selection="holdout",
     min_steps=0,
+    last_update=None,
     device="cpu",
     max_updates=3,
 )
@@ -51,7 +55,7 @@ _CTX = {}
 
 def _ctx(cfg, task_cls=StreamChurnTask):
     key = (task_cls.__name__, cfg.holdout_frac, cfg.min_initial_rows, cfg.delta_i_days, cfg.selection,
-           cfg.min_increment_rows, cfg.min_increment_class_rows)
+           cfg.last_update)
     if key not in _CTX:
         ds = StreamDataset()
         _CTX[key] = build_context(
@@ -98,6 +102,7 @@ def test_every_mode_runs_three_updates(tmp_path, mode):
         expected = {"model.pt"} | ({"cl_state.pt"} if e["cl_state"] is not None else set())
         assert {f.name for f in d.glob("*.pt")} == expected
         assert e["selection_rows"] > 0 and e["cost"]["steps"] > 0
+        assert isinstance(e["new_rows"], int) and e["new_rows"] > 0
         assert e["anytime"][0]["step"] == 0
         assert set(e["deploy_score"]) == {"2", "3"}
 
@@ -332,7 +337,7 @@ def test_the_last_update_has_no_report_window_and_is_not_run(tmp_path):
     again = run_chain(cfg)  # recognised as complete from chain.json alone
     assert again["status"] == "complete" and again["ran_now"] == []
     budget = _cfg(tmp_path, mode="incremental", stop_rule="budget", max_updates=None, **NEXT)
-    assert len(planned_episodes(budget, ctx.plan.episodes)) == ctx.plan.num_updates  # no selection: all run
+    assert len(planned_episodes(ctx, budget)) == ctx.plan.num_updates  # no selection: all run
 
 
 def test_holdout_selection_needs_held_out_entities():
@@ -348,27 +353,90 @@ def test_default_increment_is_the_task_window():
     assert all((b - a) == ctx.task.timedelta for a, b in zip(times, times[1:]))
 
 
-def test_merge_small_increments():
-    day = pd.Timestamp("2020-01-01")
-    times = [day + pd.Timedelta(days=10 * k) for k in range(5)]  # increments of 10 days
-    end = day + pd.Timedelta(days=50)
-    # rows per increment: 5, 1, 1, 5, 1
-    counts = [5, 1, 1, 5, 1]
-    anchors = [times[k] + pd.Timedelta(days=1) for k, c in enumerate(counts) for _ in range(c)]
+def test_updates_stop_at_val_and_scoring_ends_with_the_last_reported_window(tmp_path):
+    cfg = _cfg(tmp_path, mode="incremental", max_updates=None, max_steps=10, anytime=False, last_update="val", **NEXT)
+    ctx = _ctx_for(cfg)
+    t_val = pd.Timestamp(StreamDataset().val_timestamp)
+    eps = planned_episodes(ctx, cfg)
 
-    assert merge_small_increments(times, end, anchors, None, 0, 0) == times
-    # [t0,t1) has 5 -> keep t1; [t1,t2) has 1 -> drop t2; [t1,t3) has 2 -> drop t3; [t1,t4) has 7 -> keep t4;
-    # the final [t4,end) has 1 -> t4 is merged back.
-    assert merge_small_increments(times, end, anchors, None, 5, 0) == [times[0], times[1]]
-    assert merge_small_increments(times, end, anchors, None, 2, 0) == [times[0], times[1], times[3]]
-    # Class rule: positives only in the first and fourth increment.
-    targets = [1, 1, 0, 0, 0] + [0] + [0] + [1, 1, 0, 0, 0] + [0]
-    assert merge_small_increments(times, end, anchors, targets, 1, 2) == [times[0], times[1]]
-    assert merge_small_increments(times, end, anchors, targets, 1, 1) == [times[0], times[1]]
+    assert t_val in ctx.plan.update_times and eps[-1].update_time == t_val
+    assert len(eps) < ctx.plan.num_updates - 1  # the data goes on after t_val; the updates do not
+    summary = run_chain(cfg, ctx=ctx)
+    assert summary["episodes_done"] == len(eps)
+    last = eps[-1].index
+    rows = pd.read_parquet(cfg.chain_root() / "rows.parquet")
+    for e in _episodes(cfg):
+        preds = pd.read_parquet(cfg.seed_dir() / f"ep{e['episode']:03d}" / "preds.parquet").merge(rows, on=ROW_COL)
+        assert preds.window.min() == e["episode"] + 1 and preds.window.max() == last + 2
+    again = run_chain(cfg)  # recognised as complete from chain.json alone
+    assert again["status"] == "complete" and again["ran_now"] == []
 
 
-def test_merge_rule_changes_the_plan_and_its_hash():
-    plain = _ctx_for(_cfg("/unused", **NEXT))
-    merged = _ctx_for(_cfg("/unused", min_increment_rows=10**6, **NEXT))
-    assert merged.plan.num_updates == 1 < plain.plan.num_updates
-    assert merged.protocol.hash() != plain.protocol.hash()
+def test_windows_without_a_metric_are_passed_over(tmp_path):
+    cfg = _cfg(tmp_path, mode="incremental", max_updates=2, max_steps=10, anytime=False, **NEXT)
+    base = _ctx_for(cfg)
+    # Window 3 keeps one class only, so it has no AUROC.
+    rows = base.rows.copy()
+    full = base.wrapper.full_table.df
+    drop = set(rows[ROW_COL][(rows.window == 3) & (rows.target > 0)])
+    assert drop
+    keep = ~full[ROW_COL].isin(drop).to_numpy()
+    ctx = _ctx_for(cfg)
+    ctx.wrapper.full_table.df = full[keep].reset_index(drop=True)
+    ctx.rows = rows[~rows[ROW_COL].isin(drop)].reset_index(drop=True)
+    ctx.defined = defined_windows(ctx.rows, ctx.plan.num_windows, True)
+
+    assert not ctx.defined[3] and ctx.defined[2] and ctx.defined[4]
+    assert eval_windows(ctx, cfg, ctx.plan.episodes[0]) == (2, 4)
+    assert eval_windows(ctx, cfg, ctx.plan.episodes[1]) == (4, 5)
+    run_chain(cfg, ctx=ctx)
+    first, second = _episodes(cfg)
+    assert (first["deploy_window"], first["report_window"], first["skipped_windows"]) == (2, 4, 1)
+    assert (second["deploy_window"], second["report_window"], second["skipped_windows"]) == (4, 5, 1)
+    assert np.isfinite(first["reported_score"][str(first["convergence"]["primary"])])
+
+
+@pytest.mark.parametrize("mode", ["scratch_all", "incremental", "ewc", "shrink_perturb"])
+def test_an_increment_without_new_labels_carries_the_model_over(tmp_path, mode):
+    cfg = _cfg(tmp_path, mode=mode, max_updates=3, max_steps=10, anytime=False, **NEXT)
+    ctx = _ctx_for(cfg)
+    # Remove the rows that become labelled at the second update.
+    ep = ctx.plan.episodes[1]
+    full = ctx.wrapper.full_table.df
+    t = full[ctx.task.time_col]
+    gone = ((t > ep.new_after) & (t <= ep.labelled_until)).to_numpy()
+    assert gone.any()
+    ids = set(full[ROW_COL][gone])
+    ctx.wrapper.full_table.df = full[~gone].reset_index(drop=True)
+    ctx.rows = ctx.rows[~ctx.rows[ROW_COL].isin(ids)].reset_index(drop=True)
+    ctx.defined = defined_windows(ctx.rows, ctx.plan.num_windows, True)  # those rows were a window too
+
+    summary = run_chain(cfg, ctx=ctx)
+    assert summary["episodes_done"] == 3
+    one, two, three = _episodes(cfg)
+    assert two["carried_over"] and not two["trained"] and two["cost"]["steps"] == 0 and two["new_rows"] == 0
+    assert not one["carried_over"] and not three["carried_over"] and three["cost"]["steps"] > 0
+    a = torch.load(cfg.seed_dir() / "ep001" / "model.pt")
+    b = torch.load(cfg.seed_dir() / "ep002" / "model.pt")
+    assert all(torch.equal(a[k], b[k]) for k in a)
+    assert np.isfinite(two["reported_score"]["final"])
+
+
+def test_min_steps_follow_the_newest_increment():
+    cfg = _cfg("/unused", min_steps=2000, max_steps=10_000, batch_size=128)
+    assert min_steps_for(cfg, 22) == 200          # floor
+    assert min_steps_for(cfg, 12_800) == 1000     # 10 passes
+    assert min_steps_for(cfg, 10**6) == 2000      # cap
+    cfg.min_new_passes = None
+    assert min_steps_for(cfg, 22) == 2000
+    cfg.max_steps = 500
+    assert min_steps_for(cfg, 22) == 500
+
+
+def test_first_update_needs_min_initial_rows():
+    small = _ctx_for(_cfg("/unused", **NEXT))
+    large = _ctx_for(_cfg("/unused", min_initial_rows=600, **NEXT))
+    assert large.plan.update_times[0] > small.plan.update_times[0]
+    assert len(large.wrapper.trainable(large.plan.update_times[0]).df) >= 600
+    assert set(large.plan.update_times) <= set(small.plan.update_times)  # same grid, later start
+    assert large.protocol.hash() != small.protocol.hash()
