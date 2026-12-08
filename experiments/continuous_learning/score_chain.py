@@ -14,6 +14,7 @@ regression. AUROC is invariant to the logistic link, so nothing is lost.
 from __future__ import annotations
 
 import random
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -132,7 +133,9 @@ def rows_frame(full_table: Table, task: EntityTask, plan: EpisodePlan) -> pd.Dat
 def write_rows_table(path: str | Path, rows: pd.DataFrame) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp.parquet")
+    # Seeds of one chain start together and share this file: a temporary name per
+    # process, then an atomic rename.
+    tmp = path.with_name(f".{path.stem}.{os.getpid()}.tmp.parquet")
     rows.to_parquet(tmp, index=False)
     tmp.replace(path)
 
