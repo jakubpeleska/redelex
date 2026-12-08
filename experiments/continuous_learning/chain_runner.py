@@ -813,6 +813,11 @@ def _score_and_record(ctx, cfg, mode, ep, ep_dir, model, deploy, seed, loaded, *
         "deploy_span": list(ctx.plan.window_bounds(windows[0])),
         "deploy_window": windows[0],
         "report_window": windows[1],
+        # Start dates of the selection window and of the reported one: with
+        # report_rows they let the analysis count each reported window once.
+        "deploy_window_start": ctx.plan.window_bounds(windows[0])[0],
+        "report_window_start": None if windows[1] is None else ctx.plan.window_bounds(windows[1])[0],
+        "report_span": None if windows[1] is None else list(ctx.plan.window_bounds(windows[1])),
         # Windows without a metric that were passed over to reach the two above.
         "skipped_windows": (windows[1] if windows[1] is not None else windows[0]) - ep.index
                            - (2 if windows[1] is not None else 1),

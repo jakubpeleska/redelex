@@ -394,6 +394,13 @@ def test_windows_without_a_metric_are_passed_over(tmp_path):
     assert (first["deploy_window"], first["report_window"], first["skipped_windows"]) == (2, 4, 1)
     assert (second["deploy_window"], second["report_window"], second["skipped_windows"]) == (4, 5, 1)
     assert np.isfinite(first["reported_score"][str(first["convergence"]["primary"])])
+    # Both updates name the start of their two windows, so a reported window
+    # shared by several updates can be counted once.
+    bounds = ctx.plan.window_bounds
+    assert pd.Timestamp(first["deploy_window_start"]) == bounds(2)[0]
+    assert pd.Timestamp(first["report_window_start"]) == bounds(4)[0]
+    assert pd.Timestamp(second["deploy_window_start"]) == pd.Timestamp(first["report_window_start"])
+    assert first["report_rows"] == int((ctx.rows.window == 4).sum())
 
 
 @pytest.mark.parametrize("mode", ["scratch_all", "incremental", "ewc", "shrink_perturb"])
