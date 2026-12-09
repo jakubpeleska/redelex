@@ -546,7 +546,7 @@ def _validate_at_step0(lightning_model, val_loader, device) -> dict:
                       enable_progress_bar=False, enable_model_summary=False, use_distributed_sampler=False,
                       inference_mode=False)  # metric states are reused by the training run
     logged = probe.validate(lightning_model, val_loader, verbose=False)
-    out = {k: float(v) for k, v in (logged[0] if logged else {}).items()}
+    out = {k: float(v) for k, v in (logged[0] if logged else {}).items() if k.startswith("val_")}
     out["seconds"] = time.perf_counter() - t0
     return out
 
