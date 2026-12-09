@@ -141,9 +141,12 @@ class ChainConfig:
     # Stopping: check every `check_every` steps, or every `check_every_epochs`
     # of an epoch over the training rows (at least `check_min_steps`).
     check_every: Optional[int] = 100
+    # With `check_min_div` = d the interval is (minimum steps of the update) / d,
+    # between `check_min_steps` and `check_every`; None keeps `check_every` fixed.
+    check_min_div: Optional[int] = 20
     check_every_epochs: Optional[float] = None
     check_min_steps: int = 10
-    patiences: tuple = (5, 10)
+    patiences: tuple = (5,)
     monitor: str = "val_loss"
     # "convergence": stop on the selection rows' loss. "budget": train exactly
     # max_steps steps, no validation, keep the final weights (RQ4's steps per update B).
@@ -515,10 +518,36 @@ def _neighbors(cfg: ChainConfig) -> list[int]:
     return [int(cfg.num_neighbors / 2**i) for i in range(cfg.gnn_layers)]
 
 
-def _check_interval(cfg: ChainConfig, n_train_rows: int) -> int:
+def _check_interval(cfg: ChainConfig, n_train_rows: int, new_rows: Optional[int] = None) -> int:
+    """Optimiser steps between validation checks of one update.
+
+    By default the interval follows the update's minimum number of steps
+    (:func:`min_steps_for`): one check every ``min_steps / check_min_div`` steps,
+    never fewer than ``check_min_steps`` and never more than ``check_every``. Small
+    increments, whose best checkpoint comes within the first tens of steps, are
+    then checked finely; large ones keep the ``check_every`` interval.
+    """
     if cfg.check_every_epochs is not None:
         return epoch_steps(n_train_rows, cfg.batch_size, cfg.check_every_epochs, minimum=cfg.check_min_steps)
-    return int(cfg.check_every)
+    if cfg.check_min_div is None or new_rows is None:
+        return int(cfg.check_every)
+    scaled = min_steps_for(cfg, new_rows) // int(cfg.check_min_div)
+    return int(max(cfg.check_min_steps, min(cfg.check_every, scaled)))
+
+
+def _validate_at_step0(lightning_model, val_loader, device) -> dict:
+    """Validation loss and metric of the weights an update starts from.
+
+    Recorded only: the starting weights are never a candidate at selection, so no
+    callback of the training run sees this pass.
+    """
+    t0 = time.perf_counter()
+    probe = L.Trainer(accelerator=device.type, devices=1, logger=False, callbacks=[], enable_checkpointing=False,
+                      enable_progress_bar=False, enable_model_summary=False, use_distributed_sampler=False)
+    logged = probe.validate(lightning_model, val_loader, verbose=False)
+    out = {k: float(v) for k, v in (logged[0] if logged else {}).items()}
+    out["seconds"] = time.perf_counter() - t0
+    return out
 
 
 def _atomic_json(path: Path, payload: dict) -> None:
@@ -689,7 +718,7 @@ def run_update(ctx: ExperimentContext, cfg: ChainConfig, mode: ModeSpec, ep, pre
         logger.log_hyperparams({"chain_key": cfg.chain_key, "seed": cfg.seed, "episode": ep.index,
                                 "update_time": str(ep.update_time), "protocol_hash": ctx.protocol.hash(),
                                 "mode": cfg.mode, "variant": cfg.variant})
-    check_every = None if budget else _check_interval(cfg, n_train)
+    check_every = None if budget else _check_interval(cfg, n_train, new_rows)
     val_kwargs = (dict(limit_val_batches=0) if budget
                   else dict(val_check_interval=check_every, check_val_every_n_epoch=None))
     trainer = L.Trainer(
@@ -707,6 +736,7 @@ def run_update(ctx: ExperimentContext, cfg: ChainConfig, mode: ModeSpec, ep, pre
         use_distributed_sampler=False,
     )
     setup_s = time.perf_counter() - t_setup
+    step0 = None if budget else _validate_at_step0(lightning_model, val_loader, device)
     trainer.fit(lightning_model, train_loader.loader, val_loader)
 
     # Continue (and score) from the primary patience's best weights, or from the
@@ -720,13 +750,13 @@ def run_update(ctx: ExperimentContext, cfg: ChainConfig, mode: ModeSpec, ep, pre
                              selection=selection, selection_source=selection_source, check_every=check_every,
                              steps_per_epoch=steps_per_epoch, anytime_rows=len(anytime_table.df), setup_s=setup_s,
                              optimizer=optimizer, anchor=anchor, buffer=buffer, loss_fn=lightning_model.loss_fn,
-                             report=report, windows=windows, n_new=new_rows)
+                             report=report, windows=windows, n_new=new_rows, step0=step0)
 
 
 def _score_and_record(ctx, cfg, mode, ep, ep_dir, model, deploy, seed, loaded, *, sources, meter, convergence,
                       anytime_cb, selection, selection_source, check_every, steps_per_epoch, anytime_rows,
                       setup_s, optimizer, anchor, buffer, loss_fn, report=None, windows=(None, None),
-                      n_new=None) -> dict:
+                      n_new=None, step0=None) -> dict:
     task, device = ctx.task, ctx.device
     t_score = time.perf_counter()
 
@@ -839,6 +869,7 @@ def _score_and_record(ctx, cfg, mode, ep, ep_dir, model, deploy, seed, loaded, *
         "report_rows": None if report is None else len(report.df),
         "scored_rows": len(to_score.df),
         "check_every": check_every,
+        "step0": step0,
         "final_lr": None if optimizer is None else float(optimizer.param_groups[0]["lr"]),
         "cl_state": cl_state,
         "steps_per_epoch": steps_per_epoch,

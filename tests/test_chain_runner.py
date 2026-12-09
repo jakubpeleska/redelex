@@ -12,6 +12,7 @@ from experiments.continuous_learning.chain_runner import (
     defined_windows,
     eval_windows,
     min_steps_for,
+    _check_interval,
     parse_args,
     planned_episodes,
     run_chain,
@@ -214,6 +215,9 @@ def test_calibration_options_dense_anytime_and_plateau(tmp_path):
     assert steps[:4] == [0, 10, 20, 30]
     hist = ep["convergence"]["history_extra"]
     assert len(hist["val_roc_auc"]) == ep["convergence"]["checks"] == len(hist["val_loss"])
+    # The starting weights are validated once, recorded, and never a candidate.
+    assert np.isfinite(ep["step0"]["val_loss"]) and np.isfinite(ep["step0"]["val_roc_auc"])
+    assert all(step > 0 for step, _ in ep["convergence"]["history"])
     assert ep["final_lr"] <= cfg.lr
 
 
@@ -447,3 +451,14 @@ def test_first_update_needs_min_initial_rows():
     assert len(large.wrapper.trainable(large.plan.update_times[0]).df) >= 600
     assert set(large.plan.update_times) <= set(small.plan.update_times)  # same grid, later start
     assert large.protocol.hash() != small.protocol.hash()
+
+
+def test_check_interval_follows_the_minimum_steps():
+    cfg = ChainConfig("d", "t", "incremental", 0, "/tmp/x")
+    assert cfg.patiences == (5,) and cfg.check_min_div == 20
+    assert _check_interval(cfg, 10**6, 22) == 10          # 200-step minimum
+    assert _check_interval(cfg, 10**6, 12_800) == 50      # 1,000-step minimum
+    assert _check_interval(cfg, 10**6, 10**6) == 100      # 2,000-step minimum
+    assert _check_interval(cfg, 10**6) == 100             # no increment size known
+    fixed = ChainConfig("d", "t", "incremental", 0, "/tmp/x", check_min_div=None)
+    assert _check_interval(fixed, 10**6, 22) == 100
