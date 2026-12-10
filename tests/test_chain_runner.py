@@ -476,7 +476,7 @@ def test_check_interval_follows_the_minimum_steps():
 
 
 @pytest.mark.parametrize("mode", ["replay_p50", "cumulative"])
-def test_stage1_stopping_rule_inside_a_chain(tmp_path, monkeypatch):
+def test_stage1_stopping_rule_inside_a_chain(tmp_path, monkeypatch, mode):
     """The settings of the main runs, scaled down: selection on the next window, patience 5, a minimum
     number of steps that follows the new rows, a check interval that follows the minimum, and model.pt
     holding the weights of the best validation loss."""
