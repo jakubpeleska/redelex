@@ -491,8 +491,8 @@ def test_stage1_stopping_rule_inside_a_chain(tmp_path, monkeypatch, mode):
             super().on_validation_end(trainer, pl_module)
 
     monkeypatch.setattr(cr, "ConvergenceCallback", Spy)
-    cfg = _cfg(tmp_path, mode=mode, patiences=(5,), max_steps=300, min_steps=120, min_steps_floor=40,
-               min_new_passes=10.0, check_every=100, check_min_div=20, check_min_steps=2, anytime=False, **NEXT)
+    cfg = _cfg(tmp_path, mode=mode, patiences=(5,), max_steps=300, min_steps=200, min_steps_floor=20,
+               min_new_passes=20.0, check_every=100, check_min_div=10, check_min_steps=1, anytime=False, **NEXT)
     summary = run_chain(cfg, ctx=_ctx(cfg))
 
     assert summary["status"] == "complete" and summary["episodes_done"] == 3
@@ -502,7 +502,7 @@ def test_stage1_stopping_rule_inside_a_chain(tmp_path, monkeypatch, mode):
         minimum = min_steps_for(cfg, e["new_rows"])
         every = _check_interval(cfg, sum(e["train_rows"].values()), e["new_rows"])
         intervals.add(every)
-        assert conv["min_steps"] == minimum and e["check_every"] == every == max(2, minimum // 20)
+        assert conv["min_steps"] == minimum and e["check_every"] == every == max(1, minimum // 10)
         history = conv["history"]
         assert [s for s, _ in history] == [every * (i + 1) for i in range(len(history))]
 
