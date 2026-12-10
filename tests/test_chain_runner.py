@@ -20,6 +20,7 @@ from experiments.continuous_learning.chain_runner import (
 )
 from experiments.continuous_learning.score_chain import metric_value
 from experiments.continuous_learning.modes import ABLATION_ROSTER, MAIN_ROSTER, get_mode
+from redelex.nn.train import ConvergenceCallback
 from redelex.continual.anchors import HOLDOUT_COL, ROW_COL
 
 from .conftest import STREAM_COL_TO_STYPE
@@ -85,7 +86,11 @@ def test_plan_has_several_updates_and_a_label_delay():
         assert not train[ctx.task.time_col].between(lo, hi, inclusive="left").any()
 
 
-@pytest.mark.parametrize("mode", [m.name for m in MAIN_ROSTER + ABLATION_ROSTER])
+# The other shares and window lengths take the code path of replay_p50 and scratch_k2.
+_SAME_PATH = {"replay_p25", "replay_p75", "scratch_k4", "scratch_k8"}
+
+
+@pytest.mark.parametrize("mode", [m.name for m in MAIN_ROSTER + ABLATION_ROSTER if m.name not in _SAME_PATH])
 def test_every_mode_runs_three_updates(tmp_path, mode):
     cfg = _cfg(tmp_path, mode=mode)
     seen = []
@@ -156,8 +161,9 @@ def test_preds_cover_next_window_and_past_holdout(tmp_path):
     rows = pd.read_parquet(cfg.chain_root() / "rows.parquet")
     preds = pd.read_parquet(cfg.seed_dir() / "ep002" / "preds.parquet").merge(rows, on=ROW_COL)
 
-    assert set(preds.window[preds.window < 3].unique()) <= {1, 2}
-    assert preds.loc[preds.window <= 2, "holdout"].all()  # past windows: held-out rows only
+    past = preds[preds.window <= 2]
+    assert set(past.window) == {1, 2} and past.holdout.all()  # past windows: held-out rows only, of each
+    assert set(past[ROW_COL]) == set(rows[ROW_COL][(rows.window <= 2) & rows.holdout])
     deploy = rows[rows.window == 3]
     assert set(deploy[ROW_COL]) <= set(preds[ROW_COL])  # next window scored in full
     assert np.isfinite(preds.pred).all()
@@ -198,15 +204,13 @@ def test_stateful_ablations_carry_their_state(tmp_path):
     eps = _episodes(res)
     assert eps[0]["train_rows"]["buffer"] == 0 and eps[1]["train_rows"]["buffer"] > 0
     ctx = _ctx(res)
-    import torch
-
     buf = torch.load(res.seed_dir() / "ep003" / "cl_state.pt", weights_only=False)["buffer"]["row_ids"]
     held = set(ctx.wrapper.full_table.df.loc[ctx.wrapper.full_table.df[HOLDOUT_COL], ROW_COL])
     assert held.isdisjoint(buf)
 
 
 def test_calibration_options_dense_anytime_and_plateau(tmp_path):
-    cfg = _cfg(tmp_path, mode="scratch_all", max_updates=1, anytime_every=10, plateau_patience=1, max_steps=60,
+    cfg = _cfg(tmp_path, mode="scratch_all", max_updates=1, anytime_every=10, plateau_patience=0, max_steps=100,
                patiences=(4,))
     run_chain(cfg, ctx=_ctx(cfg))
     ep = _episodes(cfg)[0]
@@ -218,7 +222,13 @@ def test_calibration_options_dense_anytime_and_plateau(tmp_path):
     # The starting weights are validated once, recorded, and never a candidate.
     assert np.isfinite(ep["step0"]["val_loss"]) and np.isfinite(ep["step0"]["val_roc_auc"])
     assert all(step > 0 for step, _ in ep["convergence"]["history"])
-    assert ep["final_lr"] <= cfg.lr
+    # The learning rate is the one a plateau scheduler reaches when it is stepped once per
+    # validation, the step-0 one included, and it has been halved at least once.
+    opt = torch.optim.Adam([torch.nn.Parameter(torch.zeros(1))], lr=cfg.lr)
+    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, "max", factor=0.5, patience=0)
+    for value in [ep["step0"]["val_roc_auc"]] + [v for _, v in hist["val_roc_auc"]]:
+        sched.step(value)
+    assert ep["final_lr"] == pytest.approx(opt.param_groups[0]["lr"]) and ep["final_lr"] < cfg.lr
     assert ep["peak_rss_gb"] > 0  # recorded after the update's leftovers are released
 
 
@@ -272,8 +282,6 @@ def test_update_grid_options_for_rq4():
 
 
 def test_run_chain_restores_the_callers_thread_count(tmp_path):
-    import torch
-
     before = torch.get_num_threads()
     cfg = _cfg(tmp_path, mode="scratch_all", max_updates=1, torch_threads=1)
     run_chain(cfg, ctx=_ctx(cfg))
@@ -294,7 +302,10 @@ def test_a_complete_chain_is_recognised_without_loading_data(tmp_path, monkeypat
     assert again["status"] == "complete" and again["ran_now"] == [] and again["episodes_done"] == 2
     longer = _cfg(tmp_path, mode="incremental", max_updates=3)
     with pytest.raises(AssertionError, match="must not run"):
-        run_chain(longer)  # not complete at 3 updates: it must load data and continue
+        run_chain(longer)  # asked for a third update: it must load data and continue
+    (cfg.seed_dir() / "ep002" / "model.pt").unlink()
+    with pytest.raises(AssertionError, match="must not run"):
+        run_chain(cfg)  # same request, but the second update is no longer committed
 
 
 NEXT = dict(selection="next_increment", holdout_frac=0.0)
@@ -379,14 +390,13 @@ def test_updates_stop_at_val_and_scoring_ends_with_the_last_reported_window(tmp_
 
 def test_windows_without_a_metric_are_passed_over(tmp_path):
     cfg = _cfg(tmp_path, mode="incremental", max_updates=2, max_steps=10, anytime=False, **NEXT)
-    base = _ctx_for(cfg)
+    ctx = _ctx_for(cfg)
     # Window 3 keeps one class only, so it has no AUROC.
-    rows = base.rows.copy()
-    full = base.wrapper.full_table.df
+    rows = ctx.rows.copy()
+    full = ctx.wrapper.full_table.df
     drop = set(rows[ROW_COL][(rows.window == 3) & (rows.target > 0)])
     assert drop
     keep = ~full[ROW_COL].isin(drop).to_numpy()
-    ctx = _ctx_for(cfg)
     ctx.wrapper.full_table.df = full[keep].reset_index(drop=True)
     ctx.rows = rows[~rows[ROW_COL].isin(drop)].reset_index(drop=True)
     ctx.defined = defined_windows(ctx.rows, ctx.plan.num_windows, True)
@@ -463,3 +473,61 @@ def test_check_interval_follows_the_minimum_steps():
     assert _check_interval(cfg, 10**6) == 100             # no increment size known
     fixed = ChainConfig("d", "t", "incremental", 0, "/tmp/x", check_min_div=None)
     assert _check_interval(fixed, 10**6, 22) == 100
+
+
+@pytest.mark.parametrize("mode", ["replay_p50", "cumulative"])
+def test_stage1_stopping_rule_inside_a_chain(tmp_path, monkeypatch):
+    """The settings of the main runs, scaled down: selection on the next window, patience 5, a minimum
+    number of steps that follows the new rows, a check interval that follows the minimum, and model.pt
+    holding the weights of the best validation loss."""
+    import experiments.continuous_learning.chain_runner as cr
+
+    snapshots = {}
+
+    class Spy(ConvergenceCallback):
+        def on_validation_end(self, trainer, pl_module):
+            weights = {k: v.detach().cpu().clone() for k, v in pl_module.model.state_dict().items()}
+            snapshots[(self.save_dir.name, int(trainer.global_step))] = weights
+            super().on_validation_end(trainer, pl_module)
+
+    monkeypatch.setattr(cr, "ConvergenceCallback", Spy)
+    cfg = _cfg(tmp_path, mode=mode, patiences=(5,), max_steps=300, min_steps=120, min_steps_floor=40,
+               min_new_passes=10.0, check_every=100, check_min_div=20, check_min_steps=2, anytime=False, **NEXT)
+    summary = run_chain(cfg, ctx=_ctx(cfg))
+
+    assert summary["status"] == "complete" and summary["episodes_done"] == 3
+    intervals = set()
+    for e in _episodes(cfg):
+        conv = e["convergence"]
+        minimum = min_steps_for(cfg, e["new_rows"])
+        every = _check_interval(cfg, sum(e["train_rows"].values()), e["new_rows"])
+        intervals.add(every)
+        assert conv["min_steps"] == minimum and e["check_every"] == every == max(2, minimum // 20)
+        history = conv["history"]
+        assert [s for s, _ in history] == [every * (i + 1) for i in range(len(history))]
+
+        # Replay the rule: stop at the first check at or after the minimum with 5 checks since the best.
+        best, best_step, since, stop = None, None, 0, None
+        for step, value in history:
+            if best is None or value < best:
+                best, best_step, since = value, step, 0
+            else:
+                since += 1
+            if since >= 5 and step >= minimum:
+                stop = step
+                break
+        stopped = conv["patience"]["5"]
+        assert stopped["hit_cap"] == (stop is None)
+        if stop is not None:
+            assert stopped["stop_step"] == stop == history[-1][0] == e["cost"]["steps"]
+        assert stopped["best_step"] == best_step and stopped["best_value"] == pytest.approx(best)
+        assert np.isfinite(e["step0"]["val_loss"])
+
+        ep_dir = cfg.seed_dir() / f"ep{e['episode']:03d}"
+        saved = torch.load(ep_dir / "model.pt")
+        at_best = snapshots[(ep_dir.name, best_step)]
+        assert set(saved) == set(at_best) and all(torch.equal(saved[k].cpu(), at_best[k]) for k in saved)
+        if best_step != history[-1][0]:  # the last weights are not the ones kept
+            last = snapshots[(ep_dir.name, history[-1][0])]
+            assert not all(torch.equal(saved[k].cpu(), last[k]) for k in saved)
+    assert len(intervals) > 1  # the interval did follow the size of the increment

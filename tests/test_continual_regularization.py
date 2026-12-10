@@ -195,8 +195,9 @@ def test_anchor_skips_parameters_whose_shape_changed(model):
     anchor = ParameterAnchor(lam=1.0)
     anchor.consolidate(model, {"weight": torch.ones(1, 3), "bias": torch.ones(1)})
     wider = nn.Linear(5, 1)  # architecture changed under the anchor
-    # the mismatched parameter is skipped rather than raising
-    assert anchor.penalty(wider).item() >= 0.0
+    # the mismatched weight is skipped rather than raising; the bias is still anchored
+    expected = 0.5 * ((wider.bias - model.bias) ** 2).sum().item()
+    assert expected > 0 and anchor.penalty(wider).item() == pytest.approx(expected)
 
 
 @pytest.mark.parametrize("lam,gamma", [(-1.0, 1.0), (1.0, -0.1), (1.0, 1.5)])
@@ -208,11 +209,10 @@ def test_anchor_rejects_bad_hyperparameters(lam, gamma):
 # --- regression: device agreement across an episode boundary -----------------
 
 
-def test_consolidate_accepts_a_fisher_on_another_device(model):
-    # An anchor restored from disk holds CPU tensors (state_dict moves them there),
-    # while the Fisher computed after trainer.fit follows the model onto the GPU.
-    # Folding one into the other used to raise "expected all tensors to be on the
-    # same device", and only at the SECOND episode of an EWC chain.
+def test_consolidate_folds_into_an_anchor_restored_from_disk(model):
+    # The CPU half of the regression below: a restored anchor takes a second
+    # Fisher and decays the first by gamma. The cross-device fold itself needs a
+    # GPU and is the next test.
     anchor = ParameterAnchor(lam=1.0, gamma=0.9)
     ones = {n: torch.ones_like(p) for n, p in model.named_parameters()}
     anchor.consolidate(model, ones)

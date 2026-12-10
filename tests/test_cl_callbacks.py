@@ -125,6 +125,7 @@ def test_anytime_final_record_is_taken_before_teardown(tmp_path):
     assert "on_fit_end" not in vars(AnytimeEvalCallback)  # Lightning moves the model to CPU before it
     _fit(Toy(), [cb], max_steps=7)
     assert [r["step"] for r in cb.records] == [0, 7] and cb.records[-1]["final"]
+    assert seen == [False, False]  # scored twice, in eval mode both times
 
 
 def test_convergence_history_replays_every_check(tmp_path):

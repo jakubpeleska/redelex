@@ -78,4 +78,4 @@ def test_epoch_steps():
     assert epoch_steps(690, 128) == 6
     assert epoch_steps(690, 128, fraction=0.25) == 2
     assert epoch_steps(10, 128, fraction=0.25, minimum=5) == 5
-    assert np.isfinite(epoch_steps(10**7, 128))
+    assert epoch_steps(10**7, 128) == 78_125
