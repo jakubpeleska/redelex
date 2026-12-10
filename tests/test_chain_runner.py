@@ -219,6 +219,7 @@ def test_calibration_options_dense_anytime_and_plateau(tmp_path):
     assert np.isfinite(ep["step0"]["val_loss"]) and np.isfinite(ep["step0"]["val_roc_auc"])
     assert all(step > 0 for step, _ in ep["convergence"]["history"])
     assert ep["final_lr"] <= cfg.lr
+    assert ep["peak_rss_gb"] > 0  # recorded after the update's leftovers are released
 
 
 def test_constant_lr_is_the_default(tmp_path):

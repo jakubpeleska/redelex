@@ -34,10 +34,13 @@ Layout::
 from __future__ import annotations
 
 import argparse
+import ctypes
+import gc
 import json
 import logging
 import os
 import random
+import resource
 import shutil
 import sys
 import time
@@ -906,6 +909,20 @@ def completed_episodes(seed_dir: Path, protocol_hash: str) -> list[int]:
     return done
 
 
+def _release_memory() -> float:
+    """Free an update's leftovers and return the process's peak resident memory so far, in GB.
+
+    A finished update leaves several GB of trainer and loader objects in reference cycles. Python's
+    automatic full collection runs too rarely to keep up, so a long chain grew until the node killed it.
+    """
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass  # not glibc
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
+
+
 def _slurm_deadline() -> Optional[float]:
     value = os.environ.get("SLURM_JOB_END_TIME")
     return float(value) if value else None
@@ -994,6 +1011,7 @@ def _run_chain(cfg: ChainConfig, mode: ModeSpec, ctx: Optional[ExperimentContext
         start = time.time()
         record = run_update(ctx, cfg, mode, ep, prev_model, ep_dir)
         record["wall_seconds"] = time.time() - start
+        record["peak_rss_gb"] = _release_memory()
         _atomic_json(ep_dir / EPISODE_FILE, record)
         durations.append(record["wall_seconds"])
         prev_model = ep_dir / "model.pt"
