@@ -149,6 +149,11 @@ class ChainConfig:
     check_min_div: Optional[int] = 20
     check_every_epochs: Optional[float] = None
     check_min_steps: int = 10
+    # With `check_dense_until` = s the checks come every `check_min_steps` steps up to
+    # step s and every `check_every` steps after it, whatever the size of the increment
+    # (the 10,000-step From Scratch(all) reference: on small increments the best
+    # step is before step 100, and a check every 10 steps to the end costs too much).
+    check_dense_until: Optional[int] = None
     patiences: tuple = (5,)
     monitor: str = "val_loss"
     # "convergence": stop on the selection rows' loss. "budget": train exactly
@@ -530,6 +535,11 @@ def _check_interval(cfg: ChainConfig, n_train_rows: int, new_rows: Optional[int]
     increments, whose best checkpoint comes within the first tens of steps, are
     then checked finely; large ones keep the ``check_every`` interval.
     """
+    if cfg.check_dense_until is not None:
+        dense, sparse, until = int(cfg.check_min_steps), int(cfg.check_every), int(cfg.check_dense_until)
+        if sparse % dense or until % sparse:
+            raise ValueError("check_dense_until must be a multiple of check_every, and check_every of check_min_steps")
+        return dense
     if cfg.check_every_epochs is not None:
         return epoch_steps(n_train_rows, cfg.batch_size, cfg.check_every_epochs, minimum=cfg.check_min_steps)
     if cfg.check_min_div is None or new_rows is None:
@@ -566,6 +576,18 @@ def _link_or_copy(src: Path, dst: Path) -> None:
         os.link(src, dst)
     except OSError:
         shutil.copyfile(src, dst)
+
+
+class _CoarserChecksAfter(L.Callback):
+    """Validate every ``every`` steps once ``after`` steps are done; before that, as the Trainer was set."""
+
+    def __init__(self, after: int, every: int):
+        self.after, self.every = int(after), int(every)
+
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+        # Runs before the loop decides on a validation for this step, so step `after` is still checked.
+        if trainer.global_step >= self.after:
+            trainer.val_check_batch = self.every
 
 
 class _SeedAudit(L.Callback):
@@ -681,6 +703,8 @@ def run_update(ctx: ExperimentContext, cfg: ChainConfig, mode: ModeSpec, ep, pre
         min_steps=min_steps_for(cfg, new_rows),
     )
     callbacks = [meter] + ([] if budget else [convergence])
+    if not budget and cfg.check_dense_until is not None:
+        callbacks.append(_CoarserChecksAfter(cfg.check_dense_until, cfg.check_every))
     anytime_cb = None
     if cfg.anytime and len(anytime_table.df):
         target = anytime_table.df[task.target_col].to_numpy()
@@ -873,6 +897,8 @@ def _score_and_record(ctx, cfg, mode, ep, ep_dir, model, deploy, seed, loaded, *
         "report_rows": None if report is None else len(report.df),
         "scored_rows": len(to_score.df),
         "check_every": check_every,
+        # Not None: `check_every` holds up to this step, the config's check_every after it.
+        "check_dense_until": None if check_every is None else cfg.check_dense_until,
         "step0": step0,
         "final_lr": None if optimizer is None else float(optimizer.param_groups[0]["lr"]),
         "cl_state": cl_state,
@@ -1051,7 +1077,7 @@ def parse_args(argv=None) -> ChainConfig:
     for name in ("patiences", "anytime_schedule"):
         args[name] = tuple(args[name])
     for name in ("check_every", "selection_max_rows", "stale_windows", "max_updates", "torch_threads",
-                 "anytime_every", "plateau_patience", "min_steps", "min_steps_floor"):
+                 "anytime_every", "plateau_patience", "min_steps", "min_steps_floor", "check_dense_until"):
         if args.get(name) is not None:
             args[name] = int(args[name])
     return ChainConfig(**args)

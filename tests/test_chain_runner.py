@@ -531,3 +531,52 @@ def test_stage1_stopping_rule_inside_a_chain(tmp_path, monkeypatch, mode):
             last = snapshots[(ep_dir.name, history[-1][0])]
             assert not all(torch.equal(saved[k].cpu(), last[k]) for k in saved)
     assert len(intervals) > 1  # the interval did follow the size of the increment
+
+
+def test_reference_run_trains_to_the_cap_with_dense_early_checks(tmp_path, monkeypatch):
+    """The From Scratch(all) reference: a fixed number of steps, no early stopping, checks every few steps
+    at first and coarser later, model.pt holding the best validation loss, and only the selection and the
+    reported window scored."""
+    import experiments.continuous_learning.chain_runner as cr
+
+    snapshots = {}
+
+    class Spy(ConvergenceCallback):
+        def on_validation_end(self, trainer, pl_module):
+            weights = {k: v.detach().cpu().clone() for k, v in pl_module.model.state_dict().items()}
+            snapshots[(self.save_dir.name, int(trainer.global_step))] = weights
+            super().on_validation_end(trainer, pl_module)
+
+    monkeypatch.setattr(cr, "ConvergenceCallback", Spy)
+    cfg = _cfg(tmp_path, mode="scratch_all", patiences=(1_000_000,), max_steps=60, check_min_steps=5,
+               check_every=20, check_dense_until=20, anytime=False, stale_windows=0, **NEXT)
+    summary = run_chain(cfg, ctx=_ctx(cfg))
+    rows = pd.read_parquet(cfg.chain_root() / "rows.parquet")
+
+    assert summary["status"] == "complete" and summary["episodes_done"] == 3
+    for e in _episodes(cfg):
+        i, conv = e["episode"], e["convergence"]
+        assert e["cost"]["steps"] == 60 and e["check_every"] == 5 and e["check_dense_until"] == 20
+        assert [s for s, _ in conv["history"]] == [5, 10, 15, 20, 40, 60]
+        stopped = conv["patience"]["1000000"]
+        assert stopped["hit_cap"] and stopped["stop_step"] == 60
+        best_step, best = min(conv["history"], key=lambda sv: (sv[1], sv[0]))
+        assert stopped["best_step"] == best_step and stopped["best_value"] == pytest.approx(best)
+        ep_dir = cfg.seed_dir() / f"ep{i:03d}"
+        saved, at_best = torch.load(ep_dir / "model.pt"), snapshots[(ep_dir.name, best_step)]
+        assert set(saved) == set(at_best) and all(torch.equal(saved[k].cpu(), at_best[k]) for k in saved)
+        assert e["anytime"] == []
+        preds = pd.read_parquet(ep_dir / "preds.parquet").merge(rows, on=ROW_COL)
+        assert set(preds.window) == {i + 1, i + 2}
+
+
+def test_dense_check_schedule_is_validated_and_parsed():
+    cfg = ChainConfig("d", "t", "scratch_all", 0, "/tmp/x", check_dense_until=200)
+    assert _check_interval(cfg, 10**6, 22) == _check_interval(cfg, 10**6, 10**6) == 10
+    with pytest.raises(ValueError):
+        _check_interval(ChainConfig("d", "t", "scratch_all", 0, "/tmp/x", check_dense_until=250), 10**6, 22)
+    parsed = parse_args(["--dataset", "d", "--task", "t", "--mode", "scratch_all", "--seed", "0", "--out_dir", "o",
+                         "--check_dense_until", "200", "--patiences", "1000000", "--anytime", "false"])
+    assert parsed.check_dense_until == 200 and parsed.patiences == (1_000_000,) and parsed.anytime is False
+    assert parse_args(["--dataset", "d", "--task", "t", "--mode", "m", "--seed", "0",
+                       "--out_dir", "o"]).check_dense_until is None
