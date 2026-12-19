@@ -164,7 +164,8 @@ cython_debug/
 logs/
 .tmp
 /notebooks/data
-results/
+results/*
+!results/tables/
 /data/
 # Methodology notebooks: commit the executed copies and the small JSON outputs,
 # never the chains (models, predictions) that notebooks write into subdirectories.
