@@ -106,7 +106,8 @@ def main() -> int:
     print("    chains x seeds and problems per database:", by_db)
     ok["1_scoring_complete"] = not bad and len(res) > 0
 
-    # Check 2: scores recomputed from the stored predictions equal the recorded ones.
+    # Check 2: scores recomputed from the stored predictions equal the recorded ones. Equal means a
+    # relative difference of at most 1e-6: the recorded MAE is computed in single precision.
     worst, n_rec, chains2 = 0.0, 0, {}
     for stage in ("stage1", "stage2"):
         s = pd.read_parquet(f"results/{stage}/scores.parquet")
@@ -115,9 +116,11 @@ def main() -> int:
         for col, name in (("report_window", "rec_reported"), ("deploy_window", "rec_deploy")):
             m = s[(s.window == s[col]) & s[name].notna()]
             d = (m.value - m[name]).abs()
+            rel = d / m[name].abs().clip(lower=1e-12)
             n_rec += len(m)
-            worst = max(worst, float(d.max()))
-            print(f"[2] {stage} {name}: {len(m)} updates, max |recomputed - recorded| {d.max():.3g}, above 1e-6: {int((d > 1e-6).sum())}")
+            worst = max(worst, float(rel.max()))
+            print(f"[2] {stage} {name}: {len(m)} updates, max |recomputed - recorded| {d.max():.3g} absolute, "
+                  f"{rel.max():.3g} relative; above 1e-6 relative: {int((rel > 1e-6).sum())}")
     on_disk = len(list(ROOT.glob("*/seed[012]")))
     print(f"    chains x seeds in the score tables: {chains2}, on disk: {on_disk}")
     ok["2_scores_equal"] = worst <= 1e-6 and sum(chains2.values()) == on_disk
