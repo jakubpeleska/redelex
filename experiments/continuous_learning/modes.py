@@ -70,6 +70,14 @@ ABLATION_ROSTER = (
     # Ash & Adams (2020) shrink 0.4 / perturb 0.1 on a warm start over all data.
     ModeSpec("shrink_perturb", warm_start=True, history="all", shrink=0.4, perturb=0.1, ablation=True),
     ModeSpec("ewc", warm_start=True, history="last", ewc_lambda=100.0, ablation=True),
+    # Tuning grids of the CL ablation (seed 0 only): EWC strength ten times below and above the
+    # default; shrink-and-perturb with one of its two values changed at a time.
+    ModeSpec("ewc_l10", warm_start=True, history="last", ewc_lambda=10.0, ablation=True),
+    ModeSpec("ewc_l1000", warm_start=True, history="last", ewc_lambda=1000.0, ablation=True),
+    ModeSpec("shrink_perturb_s20", warm_start=True, history="all", shrink=0.2, perturb=0.1, ablation=True),
+    ModeSpec("shrink_perturb_s80", warm_start=True, history="all", shrink=0.8, perturb=0.1, ablation=True),
+    ModeSpec("shrink_perturb_p001", warm_start=True, history="all", shrink=0.4, perturb=0.01, ablation=True),
+    ModeSpec("shrink_perturb_p50", warm_start=True, history="all", shrink=0.4, perturb=0.5, ablation=True),
     # Bounded replay: half of every update's samples from a 10k-row reservoir of past rows.
     ModeSpec("reservoir", warm_start=True, history="last", buffer_size=10_000, buffer_share=0.5, ablation=True),
 )

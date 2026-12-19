@@ -14,6 +14,9 @@ from scipy.stats import rankdata
 
 ROOT = Path(sys.argv[1] if len(sys.argv) > 1 else "logs/rci/x19/out")
 OUT = Path(sys.argv[2] if len(sys.argv) > 2 else "results/stage1")
+# Optional: only chains matching this pattern, and only these seeds (a glob such as "[012]").
+PATTERN = sys.argv[3] if len(sys.argv) > 3 else "*"
+SEEDS = sys.argv[4] if len(sys.argv) > 4 else "*"
 
 
 def auroc(y: np.ndarray, p: np.ndarray) -> float:
@@ -75,7 +78,7 @@ def one(seed_dir: Path) -> pd.DataFrame:
 
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
-    seed_dirs = sorted(ROOT.glob("*/seed*"))
+    seed_dirs = sorted(ROOT.glob(f"{PATTERN}/seed{SEEDS}"))
     print(len(seed_dirs), "chains x seeds", flush=True)
     with ProcessPoolExecutor(int(os.environ.get("SLURM_CPUS_PER_TASK", 8))) as ex:
         frames = []

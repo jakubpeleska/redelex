@@ -86,8 +86,10 @@ def test_plan_has_several_updates_and_a_label_delay():
         assert not train[ctx.task.time_col].between(lo, hi, inclusive="left").any()
 
 
-# The other shares and window lengths take the code path of replay_p50 and scratch_k2.
-_SAME_PATH = {"replay_p25", "replay_p75", "scratch_k4", "scratch_k8"}
+# The other shares and window lengths take the code path of replay_p50 and scratch_k2, and the
+# tuning variants of the CL ablation that of ewc and shrink_perturb.
+_SAME_PATH = {"replay_p25", "replay_p75", "scratch_k4", "scratch_k8", "ewc_l10", "ewc_l1000",
+              "shrink_perturb_s20", "shrink_perturb_s80", "shrink_perturb_p001", "shrink_perturb_p50"}
 
 
 @pytest.mark.parametrize("mode", [m.name for m in MAIN_ROSTER + ABLATION_ROSTER if m.name not in _SAME_PATH])
@@ -580,3 +582,18 @@ def test_dense_check_schedule_is_validated_and_parsed():
     assert parsed.check_dense_until == 200 and parsed.patiences == (1_000_000,) and parsed.anytime is False
     assert parse_args(["--dataset", "d", "--task", "t", "--mode", "m", "--seed", "0",
                        "--out_dir", "o"]).check_dense_until is None
+
+
+def test_cl_tuning_variants_differ_from_their_default_in_one_value():
+    ewc, sp = get_mode("ewc"), get_mode("shrink_perturb")
+    lambdas = {get_mode(n).ewc_lambda for n in ("ewc_l10", "ewc", "ewc_l1000")}
+    assert lambdas == {10.0, 100.0, 1000.0}
+    for name in ("ewc_l10", "ewc_l1000"):
+        m = get_mode(name)
+        assert (m.warm_start, m.history, m.new_share, m.shrink, m.ablation) == (True, ewc.history, None, None, True)
+    settings = {(get_mode(n).shrink, get_mode(n).perturb) for n in
+                ("shrink_perturb", "shrink_perturb_s20", "shrink_perturb_s80", "shrink_perturb_p001", "shrink_perturb_p50")}
+    assert settings == {(0.4, 0.1), (0.2, 0.1), (0.8, 0.1), (0.4, 0.01), (0.4, 0.5)}
+    for name in ("shrink_perturb_s20", "shrink_perturb_s80", "shrink_perturb_p001", "shrink_perturb_p50"):
+        m = get_mode(name)
+        assert (m.warm_start, m.history, m.new_share, m.ewc_lambda) == (True, sp.history, sp.new_share, None)

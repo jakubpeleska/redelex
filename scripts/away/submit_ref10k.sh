@@ -3,7 +3,7 @@
 # without early stopping, on the five ablation tasks, seeds 0-2. Checks every 10 steps up to
 # step 200 and every 100 after it; the best validation loss is kept. Only the selection window
 # and the reported window are scored; no anytime curves.
-#   bash logs/rci/x19/submit_ref10k.sh [dry]
+#   [SBATCH_EXTRA=-H] bash logs/rci/x19/submit_ref10k.sh [dry]     (-H submits the jobs on hold)
 # Runs from the second working copy (the new check schedule is not in the stage-3 commit).
 set -euo pipefail
 cd ~/git/claude-redelex
@@ -19,7 +19,7 @@ sub() {  # name mem njobs variant db task extra-flags
     for i in $(seq 1 $n); do
       if [ -n "$DRY" ]; then echo "dry ref-$name-s$s job $i mem ${mem}G $FLAGS $extra"; continue; fi
       dep=""; [ -n "$prev" ] && dep="-d afterany:$prev"
-      prev=$(CL_REPO=$AWAY CL_OUT=$OUT sbatch --parsable -p gpufast $dep -J x19-REF-$name-s$s --mem ${mem}G --time 04:00:00 $AWAY/slurm/rci/run_chain2.sh $list $FLAGS $extra)
+      prev=$(CL_REPO=$AWAY CL_OUT=$OUT sbatch --parsable ${SBATCH_EXTRA:-} -p gpufast $dep -J x19-REF-$name-s$s --mem ${mem}G --time 04:00:00 $AWAY/slurm/rci/run_chain2.sh $list $FLAGS $extra)
       echo "$prev REF $name-s$s $i" | tee -a logs/rci/x19/jobs_ref10k.txt
     done
   done
