@@ -177,6 +177,10 @@ class ChainConfig:
     # of the validation metric (default: constant LR).
     plateau_patience: Optional[int] = None
     stale_windows: Optional[int] = None
+    # Frequency study: score this many windows past the chain's last scored one. A fixed-budget
+    # chain has no selection window, so its last scored window is the one right after the last
+    # update; 1 adds the window a stage-1 chain reports its last update on.
+    score_after_last: int = 0
     eval_batch_size: int = 512
     # Keep every patience's best weights (best_P*.pt) after their predictions are
     # written. Off by default: model.pt is all a chain needs to continue or rescore.
@@ -519,7 +523,8 @@ def last_scored_window(ctx: ExperimentContext, cfg: ChainConfig) -> Optional[int
     if not eps:
         return None
     first, report = eval_windows(ctx, cfg, eps[-1])
-    return report if report is not None else first
+    last = report if report is not None else first
+    return min(last + cfg.score_after_last, ctx.plan.num_windows)
 
 
 def _neighbors(cfg: ChainConfig) -> list[int]:

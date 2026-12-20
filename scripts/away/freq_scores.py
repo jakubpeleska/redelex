@@ -1,7 +1,7 @@
 """Item 7 (frequency study): score a chain per delta_w-window along the timeline, from the stored
 per-row predictions. CPU only, read-only on the chain outputs.
 
-    python freq_scores.py <out.parquet> <chain glob> [<chain glob> ...] [--seeds "[012]"] [--delay_days D]
+    python freq_scores.py <out.parquet> <chain glob> [<chain glob> ...] [--seeds "[012]"] [--delay_days D] [--every M]
 
 <chain glob> is relative to logs/rci/x19/out, e.g. "rel-f1__driver-dnf__*__frq-*".
 
@@ -11,7 +11,9 @@ date a is served by the newest update with update time + delay <= a; the delay i
 used one window after t). Rows before the first such update have no serving model and are left out.
 Output: one row per chain, seed and anchor date: rows, score, the serving update and its age in
 windows. A date whose serving update has no stored prediction for some row is reported with
-missing > 0 and no score."""
+missing > 0 and no score.
+--every M uses only every M-th update of a chain, counted back from its last planned one: this is
+From Scratch(all) at an interval of M * delta_w, read from the stage-1 chain at delta_w."""
 import argparse
 import json
 import os
@@ -35,15 +37,17 @@ def auroc(y: np.ndarray, p: np.ndarray) -> float:
 
 
 def one(args) -> pd.DataFrame:
-    seed_dir, delay_days = args
+    seed_dir, delay_days, every = args
     chain_dir = seed_dir.parent
     db, task, mode, variant = chain_dir.name.split("__")
     meta = json.loads((seed_dir / "chain.json").read_text())
     dw = pd.Timedelta(meta["protocol"]["delta_w"])
     delay = dw if delay_days is None else pd.Timedelta(days=delay_days)
     rows = pd.read_parquet(chain_dir / "rows.parquet", columns=["__row__", "time", "target"])
-    eps = sorted(seed_dir.glob("ep*"), key=lambda d: int(d.name[2:]))
-    recs = [json.loads((d / "episode.json").read_text()) for d in eps if (d / "episode.json").exists()]
+    eps = [d for d in sorted(seed_dir.glob("ep*"), key=lambda d: int(d.name[2:])) if (d / "episode.json").exists()]
+    if every > 1:
+        eps = [d for d in eps if (meta["planned_updates"] - int(d.name[2:])) % every == 0]
+    recs = [json.loads((d / "episode.json").read_text()) for d in eps]
     if not recs:
         return pd.DataFrame()
     binary = recs[0].get("metric") == "roc_auc"
@@ -69,6 +73,7 @@ def one(args) -> pd.DataFrame:
             out.append((pd.Timestamp(a), int(m.sum()), missing, value, rec["episode"], age))
     f = pd.DataFrame(out, columns=["time", "rows", "missing", "value", "update", "age_windows"])
     f.insert(0, "seed", int(seed_dir.name[4:]))
+    f.insert(0, "every", every)
     f.insert(0, "metric", recs[0].get("metric"))
     for i, (k, v) in enumerate((("chain", chain_dir.name), ("db", db), ("task", task), ("mode", mode), ("variant", variant))):
         f.insert(i, k, v)
@@ -83,10 +88,11 @@ def main() -> int:
     ap.add_argument("globs", nargs="+")
     ap.add_argument("--seeds", default="*")
     ap.add_argument("--delay_days", type=float, default=None)
+    ap.add_argument("--every", type=int, default=1)
     a = ap.parse_args()
     seed_dirs = sorted({d for g in a.globs for d in ROOT.glob(f"{g}/seed{a.seeds}") if (d / "chain.json").exists()})
     with ProcessPoolExecutor(int(os.environ.get("SLURM_CPUS_PER_TASK", 8))) as ex:
-        frames = list(ex.map(one, [(d, a.delay_days) for d in seed_dirs], chunksize=1))
+        frames = list(ex.map(one, [(d, a.delay_days, a.every) for d in seed_dirs], chunksize=1))
     F = pd.concat([f for f in frames if len(f)], ignore_index=True)
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     F.to_parquet(a.out, index=False)

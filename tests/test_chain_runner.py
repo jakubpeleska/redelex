@@ -11,6 +11,7 @@ from experiments.continuous_learning.chain_runner import (
     completed_episodes,
     defined_windows,
     eval_windows,
+    last_scored_window,
     min_steps_for,
     _check_interval,
     parse_args,
@@ -388,6 +389,24 @@ def test_updates_stop_at_val_and_scoring_ends_with_the_last_reported_window(tmp_
         assert preds.window.min() == e["episode"] + 1 and preds.window.max() == last + 2
     again = run_chain(cfg)  # recognised as complete from chain.json alone
     assert again["status"] == "complete" and again["ran_now"] == []
+
+
+def test_score_after_last_adds_windows_to_a_budget_chain(tmp_path):
+    kw = dict(mode="incremental", stop_rule="budget", max_steps=5, max_updates=None, anytime=False,
+              last_update="val", stale_windows=1, **NEXT)
+    base, more = _cfg(tmp_path / "a", **kw), _cfg(tmp_path / "b", score_after_last=1, **kw)
+    ctx = _ctx_for(base)
+    last = planned_episodes(ctx, base)[-1].index
+
+    # without a selection window the chain ends on the window right after the last update
+    assert last_scored_window(ctx, base) == last + 1 and last_scored_window(ctx, more) == last + 2
+    for cfg, final in ((base, last + 1), (more, last + 2)):
+        run_chain(cfg, ctx=ctx)
+        rows = pd.read_parquet(cfg.chain_root() / "rows.parquet")
+        for e in _episodes(cfg):
+            preds = pd.read_parquet(cfg.seed_dir() / f"ep{e['episode']:03d}" / "preds.parquet").merge(rows, on=ROW_COL)
+            assert preds.window.min() == e["episode"] + 1
+            assert preds.window.max() == min(e["episode"] + 2, final)
 
 
 def test_windows_without_a_metric_are_passed_over(tmp_path):
