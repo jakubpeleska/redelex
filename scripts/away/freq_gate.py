@@ -6,7 +6,7 @@ row counts", and the table behind the cost figure. CPU only; reads score tables 
 The inputs are written by freq_scores.py: the fixed-budget chains, and From Scratch(all) of stage 1
 (with --every M for an interval of M windows). A configuration is a chain name plus its "every".
 Per task, the timeline runs from the latest first scored date to the earliest last scored date over
-all configurations and seeds. Inside it every configuration and seed must have every date, with
+all configurations and seeds (a date counts as scored when no prediction is missing). Inside it every configuration and seed must have every date, with
 equal row counts and no missing prediction; otherwise the task FAILS and gets no table.
 Score: the row-weighted mean over the dates of the timeline (dates without a defined metric are
 left out for everyone). Cost: steps, samples and training seconds of the updates that serve a date
@@ -58,7 +58,7 @@ def main() -> int:
     F["config"] = F["chain"] + np.where(F["every"] > 1, " every " + F["every"].astype(str), "")
     tables, failed = [], 0
     for (db, task), g in F.groupby(["db", "task"]):
-        span = g.groupby(["config", "seed"])["time"].agg(["min", "max"])
+        span = g[g.missing == 0].groupby(["config", "seed"])["time"].agg(["min", "max"])
         start, end = span["min"].max(), span["max"].min()
         g = g[(g.time >= start) & (g.time <= end)]
         ref = g.groupby("time")["rows"].first()

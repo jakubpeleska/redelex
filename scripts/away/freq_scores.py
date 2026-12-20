@@ -45,6 +45,9 @@ def one(args) -> pd.DataFrame:
     delay = dw if delay_days is None else pd.Timedelta(days=delay_days)
     rows = pd.read_parquet(chain_dir / "rows.parquet", columns=["__row__", "time", "target"])
     eps = [d for d in sorted(seed_dir.glob("ep*"), key=lambda d: int(d.name[2:])) if (d / "episode.json").exists()]
+    if not eps:
+        return pd.DataFrame()
+    done = len(eps)
     if every > 1:
         eps = [d for d in eps if (meta["planned_updates"] - int(d.name[2:])) % every == 0]
     recs = [json.loads((d / "episode.json").read_text()) for d in eps]
@@ -77,7 +80,7 @@ def one(args) -> pd.DataFrame:
     f.insert(0, "metric", recs[0].get("metric"))
     for i, (k, v) in enumerate((("chain", chain_dir.name), ("db", db), ("task", task), ("mode", mode), ("variant", variant))):
         f.insert(i, k, v)
-    f["updates_done"] = len(recs)
+    f["updates_done"] = done
     f["updates_planned"] = meta.get("planned_updates")
     return f
 
