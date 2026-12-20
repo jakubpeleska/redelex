@@ -13,7 +13,10 @@ from scipy.stats import rankdata
 
 pd.set_option("display.width", 250, "display.max_columns", 60, "display.max_rows", 400)
 ROOT = Path("logs/rci/x19/out")
-OUT = Path("results/stage1")
+# Optional arguments: output directory, database, seed glob. Without them: stage 1 (all but rel-amazon).
+OUT = Path(sys.argv[1] if len(sys.argv) > 1 else "results/stage1")
+DB = sys.argv[2] if len(sys.argv) > 2 else None
+SEEDS = sys.argv[3] if len(sys.argv) > 3 else "[012]"
 KEY = ["db", "task", "variant"]
 
 
@@ -62,7 +65,8 @@ def one(seed_dir: Path):
 
 
 if __name__ == "__main__":
-    seed_dirs = [d for d in sorted(ROOT.glob("*__scratch_all__*/seed*")) if not d.parent.name.startswith("rel-amazon")]
+    seed_dirs = [d for d in sorted(ROOT.glob(f"{DB or '*'}__*__scratch_all__x19*/seed{SEEDS}"))
+                 if DB or not d.parent.name.startswith("rel-amazon")]
     later, test = [], []
     with ProcessPoolExecutor(int(os.environ.get("SLURM_CPUS_PER_TASK", 8))) as ex:
         for a, b in ex.map(one, seed_dirs):

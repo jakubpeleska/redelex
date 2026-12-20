@@ -89,7 +89,7 @@ def main() -> int:
     ok = {}
 
     # Check 1: scoring with saved weights is complete, with the expected number of rows.
-    seed_dirs = [d for d in sorted(ROOT.glob("*__scratch_all__*/seed[012]"))]
+    seed_dirs = [d for d in sorted(ROOT.glob("*__scratch_all__x19*/seed[012]"))]
     with ProcessPoolExecutor(a.workers) as ex:
         res = [r for rs in ex.map(scoring_of, seed_dirs) for r in rs]
     bad = [b for _, _, _, bs in res for b in bs]
@@ -121,14 +121,14 @@ def main() -> int:
             worst = max(worst, float(rel.max()))
             print(f"[2] {stage} {name}: {len(m)} updates, max |recomputed - recorded| {d.max():.3g} absolute, "
                   f"{rel.max():.3g} relative; above 1e-6 relative: {int((rel > 1e-6).sum())}")
-    on_disk = len(list(ROOT.glob("*/seed[012]")))
+    on_disk = len(list(ROOT.glob("*__x19*/seed[012]")))
     print(f"    chains x seeds in the score tables: {chains2}, on disk: {on_disk}")
     ok["2_scores_equal"] = worst <= 1e-6 and sum(chains2.values()) == on_disk
 
     # Checks 3 and 6: every file of seeds 0-2 is on potato with the same sha256.
     rci, pot = read_sha(X19 / "mirror_sha_rci.txt"), read_sha(X19 / "mirror_sha_potato.txt")
-    now = {str(p.relative_to(ROOT)) for p in ROOT.glob("*/seed[012]/ep*/*")} | {str(p.relative_to(ROOT)) for p in ROOT.glob("*/rows.parquet")}
-    now |= {str(p.relative_to(ROOT)) for p in ROOT.glob("*/seed[012]/*") if p.is_file()}
+    now = {str(p.relative_to(ROOT)) for p in ROOT.glob("*__x19*/seed[012]/ep*/*")} | {str(p.relative_to(ROOT)) for p in ROOT.glob("*__x19*/rows.parquet")}
+    now |= {str(p.relative_to(ROOT)) for p in ROOT.glob("*__x19*/seed[012]/*") if p.is_file()}
     stat = {}
     for name in sorted(now | set(rci)):
         k = kind(name)
@@ -157,7 +157,7 @@ def main() -> int:
 
     # Checks 4 and 5: the keep list and the delete list.
     keep, delete = [], []
-    for seed_dir in sorted(ROOT.glob("*/seed[012]")):
+    for seed_dir in sorted(ROOT.glob("*__x19*/seed[012]")):
         db, task, mode, variant = seed_dir.parent.name.split("__")
         eps = sorted((d for d in seed_dir.glob("ep*") if (d / "model.pt").exists()), key=lambda d: int(d.name[2:]))
         all_eps = sorted(seed_dir.glob("ep*"), key=lambda d: int(d.name[2:]))
